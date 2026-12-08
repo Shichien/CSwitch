@@ -50,6 +50,7 @@ struct RolloutChange {
     separator: String,
     updated_first_line: String,
     original_provider: String,
+    message_id_lines: Vec<crate::message_ids::LineChange>,
 }
 
 #[derive(Serialize)]
@@ -96,6 +97,8 @@ struct RecoveryRolloutEntry {
     original_first_line: String,
     updated_first_line: String,
     separator: String,
+    #[serde(default)]
+    message_id_lines: Vec<crate::message_ids::LineChange>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -127,6 +130,7 @@ struct RolloutBackupEntry<'a> {
     updated_first_line: &'a str,
     separator: &'a str,
     original_provider: &'a str,
+    message_id_lines: &'a [crate::message_ids::LineChange],
 }
 
 #[cfg(test)]
@@ -500,6 +504,13 @@ where
             .unwrap_or(0);
     let required = largest
         .saturating_mul(2)
+        .saturating_add(
+            changes
+                .iter()
+                .flat_map(|c| &c.message_id_lines)
+                .map(|c| c.backup_bytes().saturating_mul(2))
+                .sum::<u64>(),
+        )
         .saturating_add(database_size)
         .saturating_add(original_projects.as_ref().map_or(0, |b| b.len() as u64))
         .saturating_add(updated_projects.as_ref().map_or(0, |b| b.len() as u64 * 2))
@@ -583,12 +594,14 @@ where
     let result = (|| -> Result<ProviderSyncReport, Box<dyn Error>> {
         for (index, change) in changes.iter().enumerate() {
             applied_rollouts.push(index);
-            rewrite_first_line(
+            rewrite_rollout(
                 &change.path,
                 &change.original_first_line,
                 &change.separator,
                 &change.updated_first_line,
                 index,
+                &change.message_id_lines,
+                false,
             )?;
         }
 
@@ -916,7 +929,7 @@ fn recover_pending_transaction_locked(codex_home: &Path) -> Result<(), Box<dyn E
     let manifest_path = backup_dir.join("manifest.json");
     let manifest: RecoveryManifest = serde_json::from_slice(&fs::read(&manifest_path)?)
         .map_err(|error| format!("未完成同步的备份清单无效：{error}"))?;
-    if manifest.version != 2 {
+    if !matches!(manifest.version, 2 | 3) {
         return Err(format!("不支持的同步备份版本：{}", manifest.version).into());
     }
 
@@ -1077,12 +1090,13 @@ fn restore_from_recovery_manifest(
     for (index, entry) in manifest.rollout_files.iter().enumerate() {
         let path = PathBuf::from(&entry.path);
         if let Err(error) = validate_rollout_recovery_path(codex_home, &path).and_then(|()| {
-            restore_first_line(
+            restore_rollout(
                 &path,
                 &entry.original_first_line,
                 &entry.updated_first_line,
                 &entry.separator,
                 index,
+                &entry.message_id_lines,
             )
         }) {
             errors.push(format!("恢复 rollout 失败 {}：{error}", path.display()));
@@ -1119,26 +1133,34 @@ fn validate_rollout_recovery_path(codex_home: &Path, path: &Path) -> Result<(), 
     Ok(())
 }
 
-fn restore_first_line(
+fn restore_rollout(
     path: &Path,
     original_first_line: &str,
     updated_first_line: &str,
     separator: &str,
     sequence: usize,
+    message_id_lines: &[crate::message_ids::LineChange],
 ) -> Result<(), Box<dyn Error>> {
     let (current_first_line, current_separator) = read_first_line(path)?;
-    if current_first_line == original_first_line && current_separator == separator {
+    if current_first_line == original_first_line
+        && current_separator == separator
+        && message_id_lines.is_empty()
+    {
         return Ok(());
     }
-    if current_first_line != updated_first_line || current_separator != separator {
+    if (current_first_line != updated_first_line && current_first_line != original_first_line)
+        || current_separator != separator
+    {
         return Err("rollout 在同步中断后又发生了变化".into());
     }
-    rewrite_first_line(
+    rewrite_rollout(
         path,
-        updated_first_line,
+        &current_first_line,
         separator,
         original_first_line,
         sequence,
+        message_id_lines,
+        true,
     )
 }
 
@@ -1182,19 +1204,32 @@ fn collect_rollout_changes(
             .filter(|value| !value.is_empty())
             .unwrap_or("(missing)")
             .to_string();
-        if original_provider == target_provider {
+        let message_id_lines = crate::message_ids::collect(&path)?;
+        if original_provider == target_provider && message_id_lines.is_empty() {
             continue;
         }
-        payload.insert(
-            "model_provider".to_string(),
-            Value::String(target_provider.to_string()),
-        );
+        let paginated = payload.get("history_mode").and_then(Value::as_str) == Some("paginated");
+        let updated_first_line = if original_provider == target_provider {
+            first_line.clone()
+        } else {
+            payload.insert(
+                "model_provider".to_string(),
+                Value::String(target_provider.to_string()),
+            );
+            serde_json::to_string(&record)?
+        };
+        let updated_first_line = if paginated {
+            crate::message_ids::fit_line(&first_line, &updated_first_line)?
+        } else {
+            updated_first_line
+        };
         changes.push(RolloutChange {
             path,
             original_first_line: first_line,
             separator,
-            updated_first_line: serde_json::to_string(&record)?,
+            updated_first_line,
             original_provider,
+            message_id_lines,
         });
     }
     if !invalid.is_empty() {
@@ -1249,12 +1284,33 @@ fn read_first_line(path: &Path) -> Result<(String, String), Box<dyn Error>> {
     Ok((first_line, separator.to_string()))
 }
 
+#[cfg(test)]
 fn rewrite_first_line(
     path: &Path,
     expected_first_line: &str,
     separator: &str,
     replacement_first_line: &str,
     sequence: usize,
+) -> Result<(), Box<dyn Error>> {
+    rewrite_rollout(
+        path,
+        expected_first_line,
+        separator,
+        replacement_first_line,
+        sequence,
+        &[],
+        false,
+    )
+}
+
+fn rewrite_rollout(
+    path: &Path,
+    expected_first_line: &str,
+    separator: &str,
+    replacement_first_line: &str,
+    sequence: usize,
+    message_id_lines: &[crate::message_ids::LineChange],
+    restore: bool,
 ) -> Result<(), Box<dyn Error>> {
     let source = File::open(path)?;
     let metadata = source.metadata()?;
@@ -1277,7 +1333,7 @@ fn rewrite_first_line(
             .open(&temporary)?;
         output.write_all(replacement_first_line.as_bytes())?;
         output.write_all(separator.as_bytes())?;
-        io::copy(&mut reader, &mut output)?;
+        crate::message_ids::copy_body(&mut reader, &mut output, message_id_lines, restore)?;
         let current = reader.get_ref().metadata()?;
         if current.len() != metadata.len() || current.modified()? != metadata.modified()? {
             return Err(
@@ -1502,7 +1558,7 @@ fn create_backup(
         }
 
         let manifest = BackupManifest {
-            version: 2,
+            version: 3,
             created_at: Local::now().to_rfc3339(),
             target_provider,
             config_present: original_config.is_some(),
@@ -1517,6 +1573,7 @@ fn create_backup(
                     updated_first_line: &change.updated_first_line,
                     separator: &change.separator,
                     original_provider: &change.original_provider,
+                    message_id_lines: &change.message_id_lines,
                 })
                 .collect(),
         };
@@ -1703,12 +1760,13 @@ fn rollback(
     }
     for index in applied_rollouts.iter().rev() {
         let change = &changes[*index];
-        if let Err(error) = restore_first_line(
+        if let Err(error) = restore_rollout(
             &change.path,
             &change.original_first_line,
             &change.updated_first_line,
             &change.separator,
             *index,
+            &change.message_id_lines,
         ) {
             errors.push(format!(
                 "恢复 rollout 失败 {}：{error}",
@@ -1735,6 +1793,9 @@ fn verify_applied_rollouts(changes: &[RolloutChange]) -> Result<(), Box<dyn Erro
         let (first_line, separator) = read_first_line(&change.path)?;
         if first_line != change.updated_first_line || separator != change.separator {
             return Err(format!("rollout 验证失败：{}", change.path.display()).into());
+        }
+        if !change.message_id_lines.is_empty() {
+            crate::message_ids::verify(&change.path, &change.message_id_lines)?;
         }
     }
     Ok(())
@@ -1996,6 +2057,120 @@ mod tests {
                 .join("sqlite/state_5.sqlite")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn repairs_message_history_even_when_provider_is_unchanged_and_backs_up_exact_lines() {
+        let directory = tempdir().unwrap();
+        let home = directory.path();
+        let config = b"model_provider = \"openai\"\n";
+        fs::write(home.join("config.toml"), config).unwrap();
+        let path = home.join("archived_sessions/rollout-bad-message.jsonl");
+        create_rollout(
+            &path,
+            Some("openai"),
+            r#"{"type":"response_item","payload":{"type":"message","id":"call_0123456789abcdef0123456789abcdef","role":"assistant","content":[{"type":"output_text","text":"kept"}]},"metadata":{"history_sequence":187,"retained_source":{"id":{"message_id":"call_0123456789abcdef0123456789abcdef"}}}}"#,
+        );
+        let original = fs::read(&path).unwrap();
+        let report = apply_provider_config(home, Some(config), config, "openai").unwrap();
+        assert_eq!(report.rollout_files_updated, 1);
+        let changes = collect_rollout_changes(home, "openai").unwrap();
+        assert!(changes.is_empty());
+        let manifest: RecoveryManifest = serde_json::from_slice(
+            &fs::read(Path::new(&report.backup_path).join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.version, 3);
+        assert_eq!(manifest.rollout_files[0].message_id_lines.len(), 1);
+        let entry = &manifest.rollout_files[0];
+        restore_rollout(
+            &path,
+            &entry.original_first_line,
+            &entry.updated_first_line,
+            &entry.separator,
+            0,
+            &entry.message_id_lines,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn paginated_repair_keeps_following_record_and_fork_offsets() {
+        let directory = tempdir().unwrap();
+        let home = directory.path();
+        let path = home.join("sessions/rollout-paginated.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let first = "{\"type\":\"session_meta\",\"payload\":{\"model_provider\":\"custom\",\"history_mode\":\"paginated\"}}\n";
+        let message = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"id\":\"call_cd9a831dd5eb459783bda34125697431\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"kept\"}]},\"metadata\":{\"history_sequence\":187,\"retained_source\":{\"id\":{\"message_id\":\"call_cd9a831dd5eb459783bda34125697431\"}}}}\n";
+        let last = "{\"type\":\"event_msg\",\"payload\":{\"text\":\"following\"}}\n";
+        fs::write(&path, format!("{first}{message}{last}")).unwrap();
+        let report =
+            apply_provider_config(home, None, b"model_provider = \"openai\"\n", "openai").unwrap();
+        assert_eq!(report.rollout_files_updated, 1);
+        let repaired = fs::read(&path).unwrap();
+        assert_eq!(repaired.len(), first.len() + message.len() + last.len());
+        assert_eq!(&repaired[first.len() + message.len()..], last.as_bytes());
+        let row: Value =
+            serde_json::from_slice(&repaired[first.len()..first.len() + message.len()]).unwrap();
+        assert!(crate::message_ids::valid(
+            row["payload"]["id"].as_str().unwrap()
+        ));
+        assert_eq!(
+            row["metadata"]["retained_source"]["id"]["message_id"],
+            row["payload"]["id"]
+        );
+    }
+
+    #[test]
+    fn message_history_repair_rolls_back_after_failure_and_interruption() {
+        for interrupted in [false, true] {
+            let directory = tempdir().unwrap();
+            let home = directory.path();
+            let config = b"model_provider = \"custom\"\n";
+            fs::write(home.join("config.toml"), config).unwrap();
+            let path = home.join("sessions/rollout-bad-message.jsonl");
+            create_rollout(
+                &path,
+                Some("custom"),
+                r#"{"type":"response_item","payload":{"type":"message","id":"call_0123456789abcdef0123456789abcdef","role":"assistant","content":[]}}"#,
+            );
+            let original = fs::read(&path).unwrap();
+            if interrupted {
+                let changes = collect_rollout_changes(home, "openai").unwrap();
+                let backup =
+                    create_backup(home, Some(config), None, None, &changes, &[], "openai").unwrap();
+                let change = &changes[0];
+                rewrite_rollout(
+                    &path,
+                    &change.original_first_line,
+                    &change.separator,
+                    &change.updated_first_line,
+                    0,
+                    &change.message_id_lines,
+                    false,
+                )
+                .unwrap();
+                let manifest =
+                    serde_json::from_slice(&fs::read(backup.join("manifest.json")).unwrap())
+                        .unwrap();
+                let mut errors = Vec::new();
+                restore_from_recovery_manifest(home, &backup, &manifest, &mut errors);
+                assert!(errors.is_empty(), "{errors:?}");
+            } else {
+                let error = apply_provider_config_with_hook(
+                    home,
+                    Some(config),
+                    b"model_provider = \"openai\"\n",
+                    "openai",
+                    AuthUpdate::Keep,
+                    || Err("injected failure".into()),
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("所有改动已恢复"), "{error}");
+            }
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
     }
 
     #[test]

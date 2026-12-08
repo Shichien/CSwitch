@@ -4,6 +4,7 @@ mod config;
 mod desktop;
 mod gateway;
 mod gateway_transform;
+mod message_ids;
 mod model_catalog;
 mod network;
 mod oauth;

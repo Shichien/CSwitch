@@ -147,7 +147,7 @@ pub(crate) fn sanitize_official_responses_body(body: &mut Value) -> bool {
         let invalid_id = item
             .get("id")
             .and_then(Value::as_str)
-            .is_none_or(|id| !id.starts_with("msg"));
+            .is_none_or(|id| !crate::message_ids::valid(id));
         if invalid_id
             && item.get("id").is_some()
             && let Some(object) = item.as_object_mut()
@@ -1392,6 +1392,19 @@ mod tests {
                 .iter()
                 .all(|item| item["type"] != "reasoning")
         );
+    }
+
+    #[test]
+    fn removes_overlong_or_unsafe_message_ids_but_preserves_tool_call_ids() {
+        let mut body = json!({"input":[
+            {"type":"message","id":format!("msg_{}", "x".repeat(420)),"role":"assistant","content":[]},
+            {"type":"message","id":"msg_bad:vendor","role":"assistant","content":[]},
+            {"type":"function_call","id":"fc_keep","call_id":"call_pair","name":"tool","arguments":"{}"}
+        ]});
+        assert!(sanitize_official_responses_body(&mut body));
+        assert!(body["input"][0].get("id").is_none());
+        assert!(body["input"][1].get("id").is_none());
+        assert_eq!(body["input"][2]["call_id"], "call_pair");
     }
 
     #[test]

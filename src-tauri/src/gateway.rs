@@ -813,6 +813,16 @@ fn sanitize_official_request(headers: &mut HeaderMap, bytes: Bytes) -> Result<By
         .map_err(|_| "修复官方历史消息 ID 失败".to_string())
 }
 
+fn sanitize_official_websocket_text(text: &str) -> String {
+    if let Ok(mut event) = serde_json::from_str::<Value>(text)
+        && event["type"] == "response.create"
+        && gateway_transform::sanitize_official_responses_body(&mut event)
+    {
+        return event.to_string();
+    }
+    text.to_owned()
+}
+
 fn decode_request_body(encoding: &axum::http::HeaderValue, bytes: Bytes) -> Result<Bytes, String> {
     use std::io::Read;
     if encoding == "identity" {
@@ -837,6 +847,21 @@ fn decode_request_body(encoding: &axum::http::HeaderValue, bytes: Bytes) -> Resu
 #[cfg(test)]
 mod official_request_tests {
     use super::*;
+
+    #[test]
+    fn websocket_history_repair_preserves_incremental_state_and_tool_pairs() {
+        let request = json!({"type":"response.create","previous_response_id":"resp_keep","input":[
+            {"type":"message","id":"call_wrong","role":"assistant","content":[{"type":"output_text","text":"keep"}]},
+            {"type":"function_call","id":"fc_keep","call_id":"call_pair","name":"tool","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_pair","output":"ok"}
+        ]});
+        let repaired: Value =
+            serde_json::from_str(&sanitize_official_websocket_text(&request.to_string())).unwrap();
+        let mut expected = request;
+        expected["input"][0].as_object_mut().unwrap().remove("id");
+        assert_eq!(repaired, expected);
+        assert_eq!(sanitize_official_websocket_text("not-json"), "not-json");
+    }
 
     #[test]
     fn removes_invalid_local_message_ids_and_preserves_other_ids() {
@@ -1227,7 +1252,12 @@ async fn websocket_session(
                 }
                 let closing = matches!(message, Message::Close(_));
                 let message = match message {
-                    Message::Text(v) => Up::Text(v.to_string().into()), Message::Binary(v) => Up::Binary(v),
+                    Message::Text(v) => {
+                        let text = if data.target.is_official() {
+                            sanitize_official_websocket_text(&v)
+                        } else { v.to_string() };
+                        Up::Text(text.into())
+                    }, Message::Binary(v) => Up::Binary(v),
                     Message::Ping(v) => Up::Ping(v), Message::Pong(v) => Up::Pong(v),
                     Message::Close(v) => Up::Close(v.map(|v| UpClose { code: v.code.into(), reason: v.reason.to_string().into() })),
                 };
