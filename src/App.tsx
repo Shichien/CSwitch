@@ -378,12 +378,7 @@ function App() {
     if (accounts.length === 0) return;
     const generation = ++usageGeneration.current;
     lastUsageCheck.current = Date.now();
-    void (async () => {
-      for (const account of accounts) {
-        if (usageGeneration.current !== generation) return;
-        await queryOfficialUsage(account.id);
-      }
-    })();
+    void Promise.all(accounts.map((account) => queryOfficialUsage(account.id)));
     return () => {
       if (usageGeneration.current === generation) usageGeneration.current += 1;
     };
@@ -402,12 +397,7 @@ function App() {
     if (providers.length === 0) return;
     const generation = ++providerUsageGeneration.current;
     lastProviderUsageCheck.current = Date.now();
-    void (async () => {
-      for (const provider of providers) {
-        if (providerUsageGeneration.current !== generation) return;
-        await queryProviderBalance(provider.id);
-      }
-    })();
+    void Promise.all(providers.map((provider) => queryProviderBalance(provider.id)));
     return () => {
       if (providerUsageGeneration.current === generation) {
         providerUsageGeneration.current += 1;

@@ -1,5 +1,6 @@
 //! Portable message IDs for provider switches. Tool call_id and sealed items
 //! belong to different namespaces and must not be rewritten as message IDs.
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -20,7 +21,13 @@ fn portable(id: &str) -> String {
     // A stable digest preserves identity across replay without truncating IDs
     // that share a long prefix (Magpie #4525). This is ID generation, not a
     // file checksum or an integrity check.
-    let digest = format!("{:x}", Sha256::digest(id.as_bytes()));
+    let digest = Sha256::digest(id.as_bytes());
+    // Keep the established mapping where it fits. Base64url packs the same
+    // 128 bits into 22 characters for shorter IDs, including retained copies.
+    if id.len() < 36 {
+        return format!("msg_{}", URL_SAFE_NO_PAD.encode(&digest[..16]));
+    }
+    let digest = format!("{digest:x}");
     format!("msg_{}", &digest[..32])
 }
 
@@ -247,6 +254,32 @@ mod tests {
         );
         assert_eq!(id, portable(&old));
         assert_ne!(id, portable(&(old + "b")));
+    }
+
+    #[test]
+    fn short_ids_fit_dense_lines_and_match_compacted_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-test.jsonl");
+        for len in 26..=37 {
+            let old = format!("item_{}", "a".repeat(len - 5));
+            let item = json!({"type":"message","id":old,"content":[]});
+            let meta = json!({"retained_source":{"id":{"message_id":old}}});
+            let row = json!({"type":"response_item","payload":item});
+            let compact = json!({"type":"compacted","payload":{"replacement_history":[item],"replacement_history_metadata":[meta]}});
+            std::fs::write(&path, format!("{{}}\n{row}\r\n{compact}")).unwrap();
+            let changes = collect(&path).unwrap();
+            assert_eq!(changes.len(), 2);
+            let id = portable(&old);
+            assert!(valid(&id));
+            assert_eq!(id.len(), if len < 36 { 26 } else { 36 });
+            for change in &changes {
+                assert_eq!(change.original.len(), change.updated.len());
+                assert_eq!(
+                    change.original.replace(&old, &id).trim_end(),
+                    change.updated.trim_end()
+                );
+            }
+        }
     }
 
     #[test]

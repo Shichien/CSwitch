@@ -186,7 +186,7 @@ pub(super) fn fit(app: &AppHandle, height: f64) -> Result<(), String> {
         .saturating_sub(frame_height)
         .max(1);
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
-    let minimum = ((220.0 * scale).floor() as u32).min(available).max(1);
+    let minimum = ((600.0 * scale).floor() as u32).min(available).max(1);
     let height = ((height * scale).ceil() as u32).clamp(minimum, available);
     window
         .set_size(PhysicalSize::new(inner.width, height))

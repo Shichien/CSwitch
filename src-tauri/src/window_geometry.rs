@@ -26,7 +26,7 @@ pub(super) fn initial_geometry(
         return None;
     }
 
-    let logical_width = (f64::from(work_size[0]) / scale_factor * 0.28).clamp(400.0, 640.0);
+    let logical_width = 1000.0;
     // Round down to avoid crossing a physical work-area edge at fractional DPI.
     let physical = |logical: f64, available: u32| {
         ((logical * scale_factor).floor() as u32)
@@ -34,7 +34,7 @@ pub(super) fn initial_geometry(
             .min(available)
     };
     let width = physical(logical_width, available_width);
-    let height = physical(240.0, available_height);
+    let height = physical(650.0, available_height);
     let centered = |axis: usize, inner: u32| {
         let remaining = work_size[axis] - frame_size[axis] - inner;
         (i64::from(origin[axis]) + i64::from(remaining / 2))
@@ -44,8 +44,8 @@ pub(super) fn initial_geometry(
     Some(WindowGeometry {
         width,
         height,
-        min_width: physical(360.0, available_width),
-        min_height: physical(220.0, available_height),
+        min_width: physical(900.0, available_width),
+        min_height: physical(600.0, available_height),
         x: centered(0, width),
         y: centered(1, height),
     })
@@ -117,52 +117,52 @@ mod tests {
     }
 
     #[test]
-    fn normal_display_uses_twenty_eight_percent_and_initial_height() {
+    fn normal_display_uses_reference_window_dimensions() {
         let geometry = initial_geometry([0, 0], [1920, 1040], 1.0, [16, 39]).unwrap();
         assert_eq!(
             geometry,
             WindowGeometry {
-                width: 537,
-                height: 240,
-                min_width: 360,
-                min_height: 220,
-                x: 683,
-                y: 380,
+                width: 1000,
+                height: 650,
+                min_width: 900,
+                min_height: 600,
+                x: 452,
+                y: 175,
             }
         );
     }
 
     #[test]
-    fn preferred_width_has_logical_lower_and_upper_bounds() {
+    fn preferred_width_preserves_reference_size_when_space_allows() {
         assert_eq!(
             initial_geometry([0, 0], [1280, 720], 1.0, [0, 0])
                 .unwrap()
                 .width,
-            400
+            1000
         );
         assert_eq!(
             initial_geometry([0, 0], [3440, 1440], 1.0, [0, 0])
                 .unwrap()
                 .width,
-            640
+            1000
         );
     }
 
     #[test]
     fn high_dpi_preserves_logical_size_not_physical_screen_percentage() {
         let geometry = initial_geometry([0, 0], [3840, 2080], 2.0, [32, 78]).unwrap();
-        assert_eq!((geometry.width, geometry.height), (1075, 480));
-        assert_eq!((geometry.min_width, geometry.min_height), (720, 440));
+        assert_eq!((geometry.width, geometry.height), (2000, 1300));
+        assert_eq!((geometry.min_width, geometry.min_height), (1800, 1200));
         // A 4K display at 200% is logically 1920 wide, not 3840 wide.
-        assert!(geometry.width < 1280);
+        assert_eq!(geometry.width, 2000);
     }
 
     #[test]
     fn fractional_dpi_rounds_down_and_centers_on_offset_monitor() {
         let geometry = initial_geometry([-1920, 40], [1920, 1000], 1.25, [20, 49]).unwrap();
-        assert_eq!((geometry.width, geometry.height), (537, 300));
-        assert_eq!((geometry.x, geometry.y), (-1239, 365));
-        assert_eq!((geometry.min_width, geometry.min_height), (450, 275));
+        assert_eq!((geometry.width, geometry.height), (1250, 812));
+        assert_eq!((geometry.x, geometry.y), (-1595, 109));
+        assert_eq!((geometry.min_width, geometry.min_height), (1125, 750));
     }
 
     #[test]
