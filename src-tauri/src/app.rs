@@ -640,7 +640,6 @@ where
     let mut settings = profiles.load_settings()?;
     let original = read_optional_file(&codex_home.join("config.toml"))?;
     let text = std::str::from_utf8(original.as_deref().unwrap_or_default())?;
-    let catalog_changed = config::with_model_catalog(text, catalog_path.as_deref())? != text;
     let old_route = settings.official_route.clone();
     if let Some(route) = &old_route {
         verify_route_config(text, route)?;
@@ -766,7 +765,7 @@ where
         return Err("准备路由期间官方登录已退出，请重新登录".into());
     }
     oauth::ensure_login_active()?;
-    let mut report = if !needs_http_config && !catalog_changed {
+    let mut report = if !needs_http_config && updated == text {
         if !live_auth.as_deref().is_some_and(is_official_credential) {
             return Err("切换期间官方登录已退出，已保留原线路，请重新登录".into());
         }
@@ -795,7 +794,7 @@ where
         report
             .warnings
             .push("本地路由或模型目录已更新，请重新打开 Codex；CSwitch 需保持运行".into());
-    } else if catalog_changed {
+    } else if updated != text {
         report
             .warnings
             .push("线路已切换，Codex 保持运行；如需刷新模型选择列表，请自行重新打开 Codex".into());
@@ -862,7 +861,22 @@ where
                 .unwrap_or(&route.provider_id),
         )?;
         let doc = parse_config(std::str::from_utf8(&direct.config)?)?;
-        config::catalog_state(&doc)?.map(|(path, _)| std::path::PathBuf::from(path))
+        if let Some((saved, _)) = config::catalog_state(&doc)? {
+            let saved = std::path::PathBuf::from(saved);
+            let current = profiles.codex_catalog_path(&direct.record.id)?;
+            // Saving a profile moves it to a new generation. Keep the original
+            // reference when restoring identical content, even across generations.
+            match current {
+                Some(path)
+                    if path != saved && read_optional_file(&saved)? == Some(fs::read(&path)?) =>
+                {
+                    Some(saved)
+                }
+                other => other,
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -926,7 +940,16 @@ fn refresh_switch_catalog(
             profiles.update_provider_catalog(id, &catalog.bytes)?;
             Ok(Vec::new())
         }
-        Err(error) => Ok(vec![format!("刷新模型列表失败，保留已有列表：{error}")]),
+        Err(error) => {
+            let status = if target.record.model_count == 0 {
+                "当前没有已保存的模型".to_string()
+            } else {
+                format!("已保留上次的 {} 个模型", target.record.model_count)
+            };
+            Ok(vec![format!(
+                "刷新模型列表失败，{status}。\n{error}\n请检查网络和供应商设置，再点击刷新模型列表。"
+            )])
+        }
     }
 }
 
@@ -943,7 +966,42 @@ pub(crate) fn refresh_provider_models_inner(
         provider.record.protocol == "anthropic_messages",
     )?;
     profiles.update_provider_catalog(id, &catalog.bytes)?;
-    list_provider_state(codex_home)
+    let mut state = list_provider_state(codex_home)?;
+    if state.active_provider_id.as_deref() == Some(id)
+        && let Err(error) = apply_refreshed_catalog(codex_home, &profiles, id)
+    {
+        state.warnings.push(format!(
+            "CSwitch 已保存模型列表，但更新 Codex 目录失败。请检查配置文件后重新刷新。\n{error}"
+        ));
+    }
+    Ok(state)
+}
+
+fn apply_refreshed_catalog(
+    codex_home: &Path,
+    profiles: &ProfileStore,
+    id: &str,
+) -> Result<(), Box<dyn Error>> {
+    let original = fs::read_to_string(codex_home.join("config.toml"))?;
+    let doc = parse_config(&original)?;
+    let Some((managed, _)) = config::catalog_state(&doc)? else {
+        return Ok(());
+    };
+    if doc.get("model_catalog_json").and_then(|v| v.as_str()) != Some(&managed) {
+        return Ok(());
+    }
+    let path = profiles.codex_catalog_path(id)?;
+    let updated = config::with_model_catalog(&original, path.as_deref())?;
+    if updated != original {
+        provider_sync::apply_configuration_state(
+            codex_home,
+            Some(original.as_bytes()),
+            updated.as_bytes(),
+            AuthUpdate::Keep,
+            &serde_json::to_vec_pretty(&profiles.load_settings()?)?,
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn enable_provider_routing_inner(
@@ -1072,7 +1130,7 @@ where
             3,
             TOTAL,
             "关闭 Codex 桌面端",
-            "正在请求 Codex 退出，避免配置文件被占用。最多等待 5 秒。",
+            "正在请求 Codex 退出，并检查是否还有其他进程在使用会话记录。",
         );
         close_codex()
     };
@@ -1163,7 +1221,7 @@ where
                 .push(format!("切换已完成，旧路由清理失败：{error}"));
         }
         report.warnings.extend(catalog_warnings);
-        progress.stage(7, TOTAL, "完成", "供应商已切换。");
+        progress.finish(TOTAL);
         Ok(report)
     })
 }
@@ -1440,11 +1498,20 @@ pub(crate) fn switch_to_official_with_progress(
             .warnings
             .push(format!("官方切换已完成，旧路由清理失败：{error}"));
     }
-    if profiles.keep_official_auth()? {
-        let route_report = activate_official_route(codex_home, "openai", progress)?;
-        report.warnings.extend(route_report.warnings);
+    // The official credentials have already been committed. Route setup is a separate step.
+    match profiles.keep_official_auth() {
+        Ok(true) => match activate_official_route(codex_home, "openai", progress) {
+            Ok(route) => report.warnings.extend(route.warnings),
+            Err(error) => report.warnings.push(format!(
+                "官方登录已生效，但开启本地路由失败。请检查路由设置后重试。\n{error}"
+            )),
+        },
+        Ok(false) => {}
+        Err(error) => report
+            .warnings
+            .push(format!("官方登录已生效，但读取路由设置失败。\n{error}")),
     }
-    progress.stage(7, TOTAL, "完成", "已切换到官方登录。");
+    progress.finish(TOTAL);
     Ok(report)
 }
 

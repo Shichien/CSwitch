@@ -42,8 +42,8 @@ export const cswitchApi = {
   cancelOfficialLogin: () => invoke<void>("cancel_official_login"),
   onProgress: (handler: (progress: OperationProgress) => void) =>
     listen<OperationProgress>("cswitch://operation-progress", (event) => handler(event.payload)),
-  onProvidersChanged: (handler: () => void) =>
-    listen("cswitch://providers-changed", () => handler()),
+  onProvidersChanged: (handler: (report: ProviderSyncReport | null) => void) =>
+    listen<ProviderSyncReport | null>("cswitch://providers-changed", (event) => handler(event.payload)),
   onOperationError: (handler: (message: string) => void) =>
     listen<string>("cswitch://operation-error", (event) => handler(event.payload)),
 };

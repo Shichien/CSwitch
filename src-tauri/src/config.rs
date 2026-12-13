@@ -592,6 +592,17 @@ pub(crate) fn with_model_catalog(
         }
     }
     if let Some(path) = path {
+        if doc.get("model_reasoning_effort").and_then(Item::as_str) == Some("none")
+            && let Some(slug) = doc.get("model").and_then(Item::as_str)
+            && let Some(default) = crate::model_catalog::default_for_unsupported_none(path, slug)?
+        {
+            let effort = &mut doc["model_reasoning_effort"];
+            let mut replacement = toml_edit::Value::from(default);
+            if let Some(previous) = effort.as_value() {
+                *replacement.decor_mut() = previous.decor().clone();
+            }
+            *effort = Item::Value(replacement);
+        }
         let path = path.to_str().ok_or("模型目录路径不是 UTF-8")?;
         let previous = doc.get("model_catalog_json").and_then(Item::as_str);
         let state = serde_json::to_string(&(path, previous))?;
@@ -734,6 +745,37 @@ mod regression_tests {
 mod managed_catalog_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn only_replaces_none_with_an_explicit_supported_default_for_the_selected_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        std::fs::write(&path, r#"{"models":[
+            {"slug":"new", "default_reasoning_level":"medium", "supported_reasoning_levels":[{"effort":"medium"},{"effort":"high"}]},
+            {"slug":"optional", "default_reasoning_level":"low", "supported_reasoning_levels":[{"effort":"none"},{"effort":"low"}]},
+            {"slug":"incomplete", "default_reasoning_level":"medium", "supported_reasoning_levels":[{"effort":"high"}]},
+            {"slug":"unknown", "supported_reasoning_levels":[]}
+        ]}"#).unwrap();
+        for (slug, before, after) in [
+            ("new", "none", "medium"),
+            ("new", "high", "high"),
+            ("new-alias", "none", "none"),
+            ("optional", "none", "none"),
+            ("incomplete", "none", "none"),
+            ("unknown", "none", "none"),
+        ] {
+            let initial = format!("model='{slug}'\nmodel_reasoning_effort='{before}' # keep\n");
+            let result = with_model_catalog(&initial, Some(&path)).unwrap();
+            assert_eq!(
+                parse_config(&result).unwrap()["model_reasoning_effort"].as_str(),
+                Some(after)
+            );
+            assert!(result.contains("# keep"));
+            assert_eq!(with_model_catalog(&result, Some(&path)).unwrap(), result);
+        }
+        let result = with_model_catalog("model='new'\n", Some(&path)).unwrap();
+        assert!(!result.contains("model_reasoning_effort"));
+    }
 
     #[test]
     fn restores_user_catalog_and_preserves_external_edits() {

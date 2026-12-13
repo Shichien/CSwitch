@@ -438,22 +438,13 @@ where
     .filter(|path| Some(path) != state_db.as_ref())
     .collect::<Vec<_>>();
     let mut sqlite_counts = match state_db.as_deref() {
-        Some(path) => match read_sqlite_provider_counts(path) {
-            Ok(counts) => counts,
-            Err(error) if is_sqlite_busy(error.as_ref()) => {
-                return Err(format!(
-                    "state_5.sqlite 正在使用，请关闭 Codex 后重试 {}：{error}",
-                    path.display()
-                )
-                .into());
-            }
-            Err(error) => return Err(error),
-        },
+        Some(path) => read_sqlite_provider_counts(path)
+            .map_err(|error| database_error(path, "读取", error.as_ref()))?,
         None => BTreeMap::new(),
     };
     for path in &extra_databases {
         for (provider, count) in read_sqlite_provider_counts(path)
-            .map_err(|error| format!("读取 SQLite 失败 {}：{error}", path.display()))?
+            .map_err(|error| database_error(path, "读取", error.as_ref()))?
         {
             *sqlite_counts.entry(provider).or_default() += count;
         }
@@ -1438,13 +1429,23 @@ fn assert_sqlite_writable(path: &Path) -> Result<(), Box<dyn Error>> {
         connection.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")?;
         Ok(())
     })();
-    result.map_err(|error| {
-        format!(
-            "state_5.sqlite 正在使用或不可写，请关闭 Codex 后重试 {}：{error}",
-            path.display()
-        )
-        .into()
-    })
+    result.map_err(|error| database_error(path, "写入", error.as_ref()).into())
+}
+
+fn database_error(path: &Path, action: &str, error: &(dyn Error + 'static)) -> String {
+    let mut message = format!(
+        "{action}会话数据库失败：{error}\n数据库：{}",
+        path.display()
+    );
+    if is_sqlite_busy(error) {
+        message.push_str("\n数据库正在使用。请保存工作，关闭 Codex 和正在读写会话的程序后重试。");
+        let processes = crate::codex_process::running_writers();
+        if !processes.is_empty() {
+            message.push_str("\n以下 Codex 进程仍在运行，无法确定具体由谁占用：\n");
+            message.push_str(&processes.join("\n\n"));
+        }
+    }
+    message
 }
 
 fn update_sqlite_provider(path: &Path, target_provider: &str) -> Result<usize, Box<dyn Error>> {
@@ -2343,7 +2344,7 @@ mod tests {
             r#"{"type":"event_msg","payload":{"message":"unchanged"}}"#,
         );
         let original_rollout = fs::read(&rollout).expect("read original rollout");
-        let state_db = codex_home.join("sqlite/state_5.sqlite");
+        let state_db = codex_home.join("sqlite").join(STATE_DB_NAME);
         create_state_db(&state_db, &[Some("openai")]);
         let lock = Connection::open(&state_db).expect("open lock connection");
         lock.execute_batch("BEGIN EXCLUSIVE")
@@ -2354,6 +2355,7 @@ mod tests {
                 .expect_err("sync should fail");
 
         assert!(error.to_string().contains("关闭 Codex"), "{error}");
+        assert!(error.to_string().contains(&state_db.display().to_string()));
         assert_eq!(
             fs::read(rollout).expect("read rollout after failure"),
             original_rollout

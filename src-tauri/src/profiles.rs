@@ -419,9 +419,8 @@ impl ProfileStore {
             return Ok(None);
         };
         let payload: serde_json::Value = serde_json::from_slice(&catalog)?;
-        let ids = payload["models"]
-            .as_array()
-            .ok_or("模型目录缺少 models")?
+        let saved = payload["models"].as_array().ok_or("模型目录缺少 models")?;
+        let ids = saved
             .iter()
             .map(|m| {
                 m["slug"]
@@ -434,14 +433,15 @@ impl ProfileStore {
         let cache = read_optional(&home.join("models_cache.json"))?
             .map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes))
             .transpose()?;
-        let known_models = match &cache {
+        let mut known_models = match &cache {
             Some(cache) => cache["models"]
                 .as_array()
                 .ok_or("Codex 模型缓存缺少 models 数组")?
-                .as_slice(),
-            None => &[],
+                .clone(),
+            None => Vec::new(),
         };
-        let catalog = crate::model_catalog::build_with_reasoning(ids, known_models)?;
+        known_models.extend(saved.iter().cloned());
+        let catalog = crate::model_catalog::build_with_reasoning(ids, &known_models)?;
         let digest = format!("{:x}", Sha256::digest(&catalog.bytes));
         let path = self
             .record_dir(&profile.record)?
@@ -1137,8 +1137,23 @@ mod tests {
                 b"",
             )
             .unwrap();
+        let public = serde_json::json!({
+            "slug": "known-model",
+            "default_reasoning_level": "low",
+            "supported_reasoning_levels": [{"effort":"low", "description":"Low"}]
+        });
+        let original = crate::model_catalog::build_with_reasoning(
+            ["known-model".into(), "known-model-alias".into()],
+            &[public],
+        )
+        .unwrap();
+        store
+            .update_provider_catalog(&provider.id, &original.bytes)
+            .unwrap();
         let old_path = store.codex_catalog_path(&provider.id).unwrap().unwrap();
         let old_bytes = fs::read(&old_path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&old_bytes).unwrap();
+        assert_eq!(saved["models"][0]["default_reasoning_level"], "low");
         let known = serde_json::json!({
             "slug": "known-model",
             "default_reasoning_level": "high",

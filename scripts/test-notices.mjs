@@ -1,0 +1,28 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
+
+const source = readFileSync(new URL("../src/lib/notices.ts", import.meta.url), "utf8");
+const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } });
+const { completed, afterCommit } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
+const title = "已切换到 测试线路";
+const report = { projectStateUpdated: true, sqliteRowsUpdated: 6, rolloutFilesUpdated: 3, warnings: [], backupPath: "/example/backup" };
+const success = completed(title, [], report);
+assert.equal(success.kind, "success");
+assert.match(success.detail, /3 个会话文件/);
+assert.match(success.detail, /6 条会话索引/);
+assert.doesNotMatch(success.detail, /备份/);
+const note = "请重新打开 Codex";
+const warning = await afterCommit(async () => ({ warnings: [note, "清理旧快照失败"] }), title, { ...report, warnings: [note] });
+assert.equal(warning.kind, "warning");
+assert.equal(warning.title, title);
+assert.equal(warning.detail.split(note).length, 2);
+assert.match(warning.detail, /清理旧快照失败/);
+assert.match(warning.detail, /example\/backup/);
+const stale = await afterCommit(async () => { throw new Error("操作锁被占用"); }, title, { ...report, warnings: [note] });
+assert.equal(stale.kind, "warning");
+assert.equal(stale.title, title);
+assert.match(stale.detail, /请重新打开 Codex/);
+assert.match(stale.detail, /未能刷新/);
+assert.match(stale.detail, /操作锁被占用/);
+console.log("操作成功、附带提醒、刷新失败和重复提醒检查通过");

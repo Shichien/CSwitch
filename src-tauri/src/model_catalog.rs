@@ -69,7 +69,7 @@ pub fn fetch_with_auth(
                 models.push(id.to_string());
             }
             if payload["has_more"] != true {
-                return build(models);
+                return build_from_public_catalog(models, &client);
             }
             let cursor = payload["last_id"]
                 .as_str()
@@ -82,6 +82,30 @@ pub fn fetch_with_auth(
         }
     }
     Err("供应商的 /v1/models 与 /models 均不存在".into())
+}
+
+fn build_from_public_catalog(
+    ids: Vec<String>,
+    client: &reqwest::blocking::Client,
+) -> Result<ModelCatalog, Box<dyn Error>> {
+    if !ids.iter().any(|id| id.trim().starts_with("gpt-")) {
+        return build(ids);
+    }
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        models: Vec<Value>,
+    }
+    // The provider key is attached only to the provider request, never to the client.
+    let url =
+        "https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json";
+    let catalog = client
+        .get(url)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.json::<Catalog>())
+        .map_err(|e| format!("读取 OpenAI 官方模型目录失败：{e}"))?;
+    build_with_reasoning(ids, &catalog.models)
 }
 
 pub fn build<I>(model_ids: I) -> Result<ModelCatalog, Box<dyn Error>>
@@ -113,9 +137,13 @@ where
         .iter()
         .map(|model| {
             let mut info = model_info(model);
-            // Generic /models responses contain IDs, not capability declarations.
-            // Preserve Codex's known reasoning metadata only for exact model IDs.
-            if let Some(known) = known_models.iter().find(|known| known["slug"] == *model) {
+            // An ID-only cache entry must not hide a later exact match with usable levels.
+            if let Some(known) = known_models.iter().find(|known| {
+                known["slug"] == *model
+                    && known["supported_reasoning_levels"]
+                        .as_array()
+                        .is_some_and(|levels| !levels.is_empty())
+            }) {
                 for field in [
                     "supported_reasoning_levels",
                     "default_reasoning_level",
@@ -134,6 +162,27 @@ where
     Ok(ModelCatalog {
         bytes: serde_json::to_vec_pretty(&json!({ "models": models }))?,
     })
+}
+
+// Codex persists `none` when the old picker had no choices. Only replace it
+// when the new catalog explicitly rules it out and declares a usable default.
+pub(crate) fn default_for_unsupported_none(
+    path: &std::path::Path,
+    slug: &str,
+) -> Result<Option<String>, Box<dyn Error>> {
+    let catalog: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let models = catalog["models"].as_array().ok_or("模型目录缺少 models")?;
+    let Some(model) = models.iter().find(|model| model["slug"] == slug) else {
+        return Ok(None);
+    };
+    let (Some(levels), Some(default)) = (
+        model["supported_reasoning_levels"].as_array(),
+        model["default_reasoning_level"].as_str(),
+    ) else {
+        return Ok(None);
+    };
+    let supports = |effort: &str| levels.iter().any(|level| level["effort"] == effort);
+    Ok((!supports("none") && supports(default)).then(|| default.to_owned()))
 }
 
 #[cfg(test)]
@@ -173,6 +222,45 @@ mod tests {
     use super::*;
     use std::thread;
     use tiny_http::{Header, Response, Server};
+
+    #[test]
+    #[ignore = "requires the live OpenAI Codex catalog"]
+    fn live_public_catalog_matches_exact_ids() {
+        let client = crate::network::blocking_builder(MODELS_TIMEOUT)
+            .unwrap()
+            .build()
+            .unwrap();
+        let catalog = build_from_public_catalog(
+            vec!["gpt-6.3-astra".into(), "gpt-6.3-astra-alias".into()],
+            &client,
+        )
+        .unwrap();
+        let data: Value = serde_json::from_slice(&catalog.bytes).unwrap();
+        let levels = data["models"][0]["supported_reasoning_levels"]
+            .as_array()
+            .unwrap();
+        assert!(levels.iter().any(|level| level["effort"] == "max"));
+        assert_eq!(data["models"][1]["supported_reasoning_levels"], json!([]));
+    }
+
+    #[test]
+    fn empty_local_entry_does_not_hide_published_levels() {
+        let models = [
+            json!({"slug": "test-model", "supported_reasoning_levels": []}),
+            json!({"slug": "test-model", "default_reasoning_level": "high",
+                   "supported_reasoning_levels": [{"effort": "high", "description": "High"}]}),
+        ];
+        let catalog =
+            build_with_reasoning(["test-model".into(), "test-model-alias".into()], &models)
+                .unwrap();
+        let data: Value = serde_json::from_slice(&catalog.bytes).unwrap();
+        assert_eq!(data["models"][0]["default_reasoning_level"], "high");
+        assert_eq!(
+            data["models"][0]["supported_reasoning_levels"],
+            models[1]["supported_reasoning_levels"]
+        );
+        assert_eq!(data["models"][1]["supported_reasoning_levels"], json!([]));
+    }
 
     #[test]
     fn root_and_v1_urls_resolve_without_duplicate_segments() {

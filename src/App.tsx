@@ -14,9 +14,10 @@ import {
   KeyRound,
   RefreshCw,
   Trash2,
-  X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { OperationNotice } from "./components/OperationNotice";
+import { afterCommit, completed, errorText, type Notice } from "./lib/notices";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ProviderCard, type ProviderUsageView } from "./components/ProviderCard";
 import { ProviderDialog } from "./components/ProviderDialog";
@@ -45,7 +46,6 @@ const EMPTY_STATE: ProviderState = {
   officialAuthAvailable: false,
 };
 
-type Notice = { kind: "success" | "error"; text: string } | null;
 type BusyAction = "load" | "official" | "save" | "route" | "delete" | "keep-auth" | string | null;
 type OfficialUsageView = UsageView<OfficialAccountUsage>;
 
@@ -186,21 +186,10 @@ function OfficialUsagePanel({
   );
 }
 
-function errorText(error: unknown): string {
-  if (typeof error === "string") return error;
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
-
-function switchedNotice(name: string, synced: number): string {
-  if (synced > 0) return `已切换到 ${name}，已同步 ${synced} 个任务`;
-  return `已切换到 ${name}`;
-}
-
 function App() {
   const [state, setState] = useState<ProviderState>(EMPTY_STATE);
   const [busy, setBusy] = useState<BusyAction>("load");
-  const [notice, setNotice] = useState<Notice>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const addMenuRef = useRef<HTMLDivElement>(null);
   const [providerDialogOpen, setProviderDialogOpen] = useState(false);
@@ -213,7 +202,6 @@ function App() {
   const [providerUsage, setProviderUsage] = useState<Record<string, ProviderUsageView>>({});
   const [usageEpoch, setUsageEpoch] = useState(0);
   const [providerUsageEpoch, setProviderUsageEpoch] = useState(0);
-  const noticeTimer = useRef<number | null>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const initialWindowFitted = useRef(false);
   const officialCancelled = useRef(false);
@@ -226,24 +214,30 @@ function App() {
   const lastProviderUsageCheck = useRef(0);
   const beginAction = () => {
     if (inFlight.current || busy || progress) return false;
+    setNotice(null);
     inFlight.current = true;
     return true;
   };
 
-  const showNotice = useCallback((kind: "success" | "error", text: string) => {
-    if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
-    setNotice({ kind, text });
-    noticeTimer.current = window.setTimeout(() => setNotice(null), 3000);
-  }, []);
+  useEffect(() => {
+    if (notice?.kind !== "success") return;
+    const timer = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
-  const reportSuccess = (name: string, report: ProviderSyncReport) => {
-    const text = switchedNotice(name, Math.max(report.rolloutFilesUpdated, report.sqliteRowsUpdated));
-    showNotice(report.warnings?.length ? "error" : "success", [text, ...(report.projectStateUpdated ? ["本地项目已同步"] : []), ...(report.warnings ?? [])].join("\n"));
-  };
+  const showError = useCallback((title: string, error: unknown) => {
+    setNotice({ kind: "error", title, detail: errorText(error) });
+  }, []);
 
   const refresh = useCallback(async () => {
-    setState(await cswitchApi.listProviders());
+    const next = await cswitchApi.listProviders();
+    setState(next);
+    return next;
   }, []);
+
+  const finish = useCallback(async (title: string, report?: ProviderSyncReport) => {
+    setNotice(await afterCommit(refresh, title, report));
+  }, [refresh]);
 
   const queryOfficialUsage = useCallback(async (accountId: string) => {
     const requestVersion = (usageRequestVersions.current[accountId] ?? 0) + 1;
@@ -308,27 +302,24 @@ function App() {
   }, [queryProviderBalance]);
 
   useEffect(() => {
-    if (state.warnings.length) showNotice("error", state.warnings.join("\n"));
-  }, [state.warnings, showNotice]);
-
-  useEffect(() => {
     let active = true;
     cswitchApi
       .listProviders()
       .then((next) => {
-        if (active) setState(next);
+        if (!active) return;
+        setState(next);
+        if (next.warnings.length) setNotice(completed("供应商列表已加载，有事项需要处理", next.warnings));
       })
       .catch((error) => {
-        if (active) showNotice("error", errorText(error));
+        if (active) showError("无法加载供应商列表", error);
       })
       .finally(() => {
         if (active) setBusy(null);
       });
     return () => {
       active = false;
-      if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
     };
-  }, [showNotice]);
+  }, [showError]);
 
   useEffect(() => {
     let disposed = false;
@@ -349,14 +340,20 @@ function App() {
     }).then((fn) => {
       if (disposed) fn(); else unlistenProgress = fn;
     });
-    void cswitchApi.onProvidersChanged(() => {
-      if (inFlight.current) return;
-      void refresh().catch((error) => showNotice("error", errorText(error)));
+    void cswitchApi.onProvidersChanged((report) => {
+      if (inFlight.current || disposed) return;
+      if (report) {
+        void finish("托盘切换已完成", report);
+      } else {
+        void refresh().then((next) => {
+          if (next.warnings.length) setNotice(completed("供应商列表已更新", next.warnings));
+        }).catch((error) => showError("无法刷新供应商列表", error));
+      }
     }).then((fn) => {
       if (disposed) fn(); else unlistenChanged = fn;
     });
     void cswitchApi.onOperationError((message) => {
-      showNotice("error", message);
+      showError("托盘操作未完成", message);
     }).then((fn) => {
       if (disposed) fn(); else unlistenError = fn;
     });
@@ -366,7 +363,7 @@ function App() {
       unlistenChanged?.();
       unlistenError?.();
     };
-  }, [refresh, showNotice]);
+  }, [finish, refresh, showError]);
 
   useEffect(() => {
     if (isLoading) return;
@@ -460,10 +457,9 @@ function App() {
     });
     try {
       const report = await cswitchApi.activateProvider(provider.id);
-      await refresh();
-      reportSuccess(provider.name, report);
+      await finish(`已切换到 ${provider.name}`, report);
     } catch (error) {
-      showNotice("error", errorText(error));
+      showError(`未能切换到 ${provider.name}`, error);
     } finally {
       inFlight.current = false;
       setProgress(null);
@@ -474,6 +470,7 @@ function App() {
   const save = async (draft: ProviderDraft) => {
     if (!beginAction()) return;
     const wasActive = Boolean(editingProvider?.active);
+    let saved = false;
     setBusy("save");
     setProgress({
       operation: "save",
@@ -496,22 +493,21 @@ function App() {
       });
       setProviderDialogOpen(false);
       setEditingProvider(null);
-      await refresh();
+      saved = true;
       setProviderUsageEpoch((value) => value + 1);
       if (result.routingRequired) {
         setRoutingProvider(result.provider);
-        showNotice("success", "供应商已保存");
+        await finish(`已保存 ${result.provider.name}`);
         return;
       }
       if (wasActive) {
         const report = await cswitchApi.activateProvider(result.provider.id);
-        await refresh();
-        reportSuccess(result.provider.name, report);
+        await finish(`已保存并重新应用 ${result.provider.name}`, report);
         return;
       }
-      showNotice("success", wasActive ? "供应商已更新并重新应用" : "供应商已保存");
+      await finish(`已保存 ${result.provider.name}`);
     } catch (error) {
-      showNotice("error", errorText(error));
+      showError(saved ? `已保存 ${draft.name}，但重新应用失败` : `未能保存 ${draft.name}`, error);
     } finally {
       inFlight.current = false;
       setProgress(null);
@@ -522,6 +518,7 @@ function App() {
   const enableRouting = async () => {
     if (!routingProvider || !beginAction()) return;
     const provider = routingProvider;
+    let enabled = false;
     setBusy("route");
     setProgress({
       operation: "activate",
@@ -534,12 +531,12 @@ function App() {
     });
     try {
       await cswitchApi.enableProviderRouting(provider.id);
-      const report = await cswitchApi.activateProvider(provider.id);
+      enabled = true;
       setRoutingProvider(null);
-      await refresh();
-      reportSuccess(provider.name, report);
+      const report = await cswitchApi.activateProvider(provider.id);
+      await finish(`已切换到 ${provider.name}`, report);
     } catch (error) {
-      showNotice("error", errorText(error));
+      showError(enabled ? `路由已启用，但未能切换到 ${provider.name}` : `未能为 ${provider.name} 启用路由`, error);
     } finally {
       inFlight.current = false;
       setProgress(null);
@@ -551,10 +548,14 @@ function App() {
     if (!beginAction()) return;
     setBusy("models");
     try {
-      setState(await cswitchApi.refreshProviderModels(provider.id));
-      showNotice("success", `${provider.name} 的模型列表已刷新`);
+      const refreshed = await cswitchApi.refreshProviderModels(provider.id);
+      setState(refreshed);
+      const active = refreshed.activeProviderId === provider.id && !refreshed.warnings.length;
+      const count = refreshed.providers.find((item) => item.id === provider.id)?.modelCount;
+      const label = count === undefined ? "模型列表" : `${count} 个模型`;
+      setNotice(completed(`${provider.name} 已刷新${label}${active ? "，重新打开 Codex 后生效" : ""}`, refreshed.warnings));
     } catch (error) {
-      showNotice("error", errorText(error));
+      showError(`未能刷新 ${provider.name} 的模型列表`, error);
     } finally {
       inFlight.current = false;
       setBusy(null);
@@ -567,10 +568,9 @@ function App() {
     try {
       await cswitchApi.deleteProvider(deletingProvider.id);
       setDeletingProvider(null);
-      await refresh();
-      showNotice("success", "供应商已删除");
+      await finish(`已删除供应商 ${deletingProvider.name}`);
     } catch (error) {
-      showNotice("error", errorText(error));
+      showError(`未能删除 ${deletingProvider.name}`, error);
     } finally {
       inFlight.current = false;
       setBusy(null);
@@ -581,14 +581,13 @@ function App() {
     if (!deletingAccount || !beginAction()) return;
     setBusy("delete-official");
     try {
-      await cswitchApi.deleteOfficialAccount(deletingAccount.id);
+      const report = await cswitchApi.deleteOfficialAccount(deletingAccount.id);
       setDeletingAccount(null);
-      await refresh();
-      showNotice("success", "官方账号已删除");
+      await finish(`已删除官方账号 ${deletingAccount.label}`, report);
     } catch (error) {
       // Keep the dialog open only when the account is still in use; that error is actionable.
       if (!String(errorText(error)).includes("当前正在使用")) setDeletingAccount(null);
-      showNotice("error", errorText(error));
+      showError(`未能删除 ${deletingAccount.label}`, error);
     } finally {
       inFlight.current = false;
       setBusy(null);
@@ -615,15 +614,16 @@ function App() {
       const report = adding ? await cswitchApi.addOfficialAccount()
         : account ? await cswitchApi.activateOfficialAccount(account.id)
         : await cswitchApi.startOfficialLogin();
-      await refresh();
       setUsageEpoch((value) => value + 1);
-      if (officialCancelled.current) showNotice("success", "操作已经完成，取消请求到达时已提交");
-      else if (adding) showNotice("success", account ? "账号登录已更新" : "账号已保存；重复登录会更新同一账号，点击卡片切换");
-      else reportSuccess(account?.label ?? "官方登录", report);
+      const title = officialCancelled.current ? "取消请求到达时，操作已完成"
+        : adding ? account ? "账号登录已更新" : "账号已保存，点击卡片即可切换"
+        : `已切换到 ${account?.label ?? "官方登录"}`;
+      await finish(title, report);
     } catch (error) {
       const message = errorText(error);
-      if (!officialCancelled.current && message !== "官方登录已取消") showNotice("error", message);
+      if (message !== "官方登录已取消") showError(adding ? "官方登录未完成" : "官方账号切换未完成", message);
     } finally {
+      officialCancelled.current = false;
       inFlight.current = false;
       setProgress(null);
       setBusy(null);
@@ -635,15 +635,11 @@ function App() {
     const enabled = !state.keepOfficialAuth;
     setBusy("keep-auth");
     try {
-      setState(await cswitchApi.setKeepOfficialAuth(enabled));
-      showNotice(
-        "success",
-        enabled
-          ? "路由模式已开启；首次启用后请重新打开 Codex，后续切换线路保持运行"
-          : "路由模式已关闭，请重新打开 Codex 使用原请求地址",
-      );
+      const next = await cswitchApi.setKeepOfficialAuth(enabled);
+      setState(next);
+      setNotice(completed(enabled ? "路由模式已开启" : "路由模式已关闭，请重新打开 Codex 使用原请求地址", next.warnings));
     } catch (error) {
-      showNotice("error", errorText(error));
+      showError(enabled ? "无法开启路由模式" : "无法关闭路由模式", error);
     } finally {
       inFlight.current = false;
       setProgress(null);
@@ -657,9 +653,9 @@ function App() {
     setBusy("official-cancelling");
     try {
       await cswitchApi.cancelOfficialLogin();
-      showNotice("success", "已取消，正在结束当前操作");
+      if (officialCancelled.current) setNotice(completed("已请求取消，正在结束登录"));
     } catch (error) {
-      showNotice("error", errorText(error));
+      showError("无法取消官方登录", error);
     }
   };
 
@@ -694,10 +690,12 @@ function App() {
       const main = shell.querySelector<HTMLElement>("main");
       const height = Math.ceil((header?.offsetHeight ?? 0) + (main?.offsetHeight ?? 0));
       initialWindowFitted.current = true;
-      void cswitchApi.fitInitialWindow(height).catch((error) => showNotice("error", errorText(error)));
+      void cswitchApi.fitInitialWindow(height).catch((error) => {
+        setNotice((current) => current ?? completed("窗口大小未能自动调整", [errorText(error)]));
+      });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [isLoading, state.providers, state.officialAccounts, officialUsage, providerUsage, hasDialog, showNotice]);
+  }, [isLoading, state.providers, state.officialAccounts, officialUsage, providerUsage, hasDialog]);
 
   const percent = progress && progress.total > 0
     ? Math.min(100, Math.round((progress.current / progress.total) * 100))
@@ -705,11 +703,8 @@ function App() {
 
   return (
     <div ref={shellRef} className={`app-shell${state.keepOfficialAuth ? " routing-active" : ""}`}>
-      {notice && (
-        <div className={`notice ${notice.kind}`} role={notice.kind === "error" ? "alert" : "status"}>
-          {notice.kind === "error" ? <X size={16} /> : <Check size={16} />}
-          <span>{notice.text}</span>
-        </div>
+      {notice && !progress && (
+        <OperationNotice key={notice.title + notice.detail} notice={notice} onClose={() => setNotice(null)} />
       )}
 
       <header className="topbar">

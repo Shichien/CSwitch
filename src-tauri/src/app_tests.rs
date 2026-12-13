@@ -292,6 +292,51 @@ fn stores_multiple_providers_with_independent_credentials_and_catalogs() {
 }
 
 #[test]
+fn refreshing_active_models_repoints_only_the_managed_catalog() {
+    let directory = tempdir().unwrap();
+    let home = directory.path();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", server.server_addr());
+    let provider = save_fixture_provider(home, "fixture", &url, "saved-key", &["old"]);
+    let profiles = ProfileStore::new(home);
+    let saved = profiles.load_provider(&provider.id).unwrap();
+    let path = profiles.codex_catalog_path(&provider.id).unwrap();
+    let source = std::str::from_utf8(&saved.config).unwrap();
+    let source = format!("model='new'\nmodel_reasoning_effort='none'\n{source}");
+    let live = config::with_model_catalog(&source, path.as_deref()).unwrap();
+    fs::write(home.join("models_cache.json"), r#"{"models":[{
+        "slug":"new", "default_reasoning_level":"high",
+        "supported_reasoning_levels":[{"effort":"low","description":"Low"},{"effort":"high","description":"High"}]
+    }]}"#).unwrap();
+    fs::write(home.join("config.toml"), &live).unwrap();
+    fs::write(home.join("auth.json"), &saved.auth).unwrap();
+    let task = std::thread::spawn(move || {
+        server
+            .recv()
+            .unwrap()
+            .respond(tiny_http::Response::from_string(
+                r#"{"data":[{"id":"new"}]}"#,
+            ))
+            .unwrap();
+    });
+    let state = refresh_provider_models_inner(home, &provider.id).unwrap();
+    task.join().unwrap();
+    assert_eq!(state.active_provider_id.as_ref(), Some(&provider.id));
+    let updated = fs::read_to_string(home.join("config.toml")).unwrap();
+    let expected = profiles.codex_catalog_path(&provider.id).unwrap();
+    assert_ne!(path, expected);
+    assert_eq!(
+        parse_config(&updated).unwrap()["model_reasoning_effort"].as_str(),
+        Some("high")
+    );
+    assert_eq!(
+        updated,
+        config::with_model_catalog(&live, expected.as_deref()).unwrap()
+    );
+    assert_eq!(fs::read(home.join("auth.json")).unwrap(), saved.auth);
+}
+
+#[test]
 fn refreshing_models_uses_saved_protocol_and_only_updates_the_catalog() {
     use std::thread;
     use tiny_http::{Header, Response, Server};
@@ -1591,14 +1636,25 @@ fn every_activation_fetches_models_and_keeps_previous_catalog_on_failure() {
                 .unwrap();
         }
     });
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    let progress = ProgressReporter::for_operation("activate", "切换供应商", move |p| {
+        captured.lock().unwrap().push(p);
+    });
     let mut previous = None;
     for expected in [
         vec!["first"],
         vec!["second", "third"],
         vec!["second", "third"],
     ] {
-        let report =
-            activate_provider_inner_with_close(dir.path(), &provider.id, || Ok(false)).unwrap();
+        let report = activate_provider_inner_with_progress(
+            dir.path(),
+            &provider.id,
+            || Ok(false),
+            &progress,
+        )
+        .unwrap();
+        assert!(events.lock().unwrap().pop().unwrap().done);
         let config = fs::read_to_string(dir.path().join("config.toml")).unwrap();
         let doc = parse_config(&config).unwrap();
         let path = doc["model_catalog_json"].as_str().unwrap();
@@ -1608,12 +1664,10 @@ fn every_activation_fetches_models_and_keeps_previous_catalog_on_failure() {
         }
         previous = Some(path.to_string());
         if !report.warnings.is_empty() {
-            assert!(
-                report
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("刷新模型列表失败"))
-            );
+            let message = report.warnings.join("\n");
+            assert!(message.contains("刷新模型列表失败"));
+            assert!(message.contains("已保留上次的 2 个模型"));
+            assert!(message.contains("503"));
         }
     }
     task.join().unwrap();

@@ -325,7 +325,7 @@ async fn save_provider(
     match &result {
         Ok(_) => {
             progress.finish(2);
-            notify_providers_changed(&app);
+            notify_providers_changed(&app, None);
         }
         Err(_) if started.load(Ordering::SeqCst) => fail_operation(&app, "save"),
         Err(_) => {}
@@ -350,7 +350,7 @@ async fn refresh_provider_models(
     .await
     .map_err(|error| error.to_string())?;
     if result.is_ok() {
-        notify_providers_changed(&app);
+        notify_providers_changed(&app, None);
     }
     result
 }
@@ -374,7 +374,7 @@ fn enable_provider_routing(app: AppHandle, provider_id: String) -> Result<(), St
         .map_err(|error| operation_error(&codex_home, "恢复上次未完成的操作", error))?;
     enable_provider_routing_inner(&codex_home, &provider_id)
         .map_err(|error| operation_error(&codex_home, "启用本地路由", error))?;
-    notify_providers_changed(&app);
+    notify_providers_changed(&app, None);
     Ok(())
 }
 
@@ -422,7 +422,7 @@ fn delete_provider(app: AppHandle, provider_id: String) -> Result<(), String> {
         .map_err(|error| operation_error(&codex_home, "恢复上次未完成的操作", error))?;
     delete_provider_inner(&codex_home, &provider_id)
         .map_err(|error| operation_error(&codex_home, "删除供应商", error))?;
-    notify_providers_changed(&app);
+    notify_providers_changed(&app, None);
     Ok(())
 }
 
@@ -453,16 +453,10 @@ async fn activate_provider_task(
             .map_err(|error| operation_error(&task_home, "获取跨进程操作锁", error))?;
         provider_sync::recover_pending_state(&task_home)
             .map_err(|error| operation_error(&task_home, "恢复上次未完成的操作", error))?;
-        let title = list_provider_state(&task_home)
-            .ok()
-            .and_then(|state| {
-                state
-                    .providers
-                    .into_iter()
-                    .find(|provider| provider.id == provider_id)
-            })
-            .map(|provider| format!("切换到 {}", provider.name))
-            .unwrap_or_else(|| "切换供应商".to_string());
+        let provider = crate::profiles::ProfileStore::new(&task_home)
+            .load_provider(&provider_id)
+            .map_err(|error| operation_error(&task_home, "读取待切换的供应商", error))?;
+        let title = format!("切换到 {}", provider.record.name);
         let progress = reporter(&handle, "activate", &title);
         activate_provider_inner_with_progress(
             &task_home,
@@ -470,12 +464,12 @@ async fn activate_provider_task(
             crate::codex_process::close_if_running,
             &progress,
         )
-        .map_err(|error| operation_error(&task_home, "切换供应商", error))
+        .map_err(|error| operation_error(&task_home, &title, error))
     })
     .await
     .map_err(|error| operation_error(&codex_home, "等待供应商切换任务", error))?;
     match &result {
-        Ok(_) => notify_providers_changed(&app),
+        Ok(report) => notify_providers_changed(&app, Some(report)),
         Err(_) if started.load(Ordering::SeqCst) => fail_operation(&app, "activate"),
         Err(_) => {}
     }
@@ -521,7 +515,7 @@ async fn delete_official_account(
     .await
     .map_err(|error| operation_error(&codex_home, "等待官方账号删除任务", error))?;
     if result.is_ok() {
-        notify_providers_changed(&app);
+        notify_providers_changed(&app, None);
     }
     result
 }
@@ -565,7 +559,7 @@ async fn start_official_login_task(
     .await
     .map_err(|error| operation_error(&codex_home, "等待官方登录任务", error))?;
     match &result {
-        Ok(_) => notify_providers_changed(&app),
+        Ok(report) => notify_providers_changed(&app, Some(report)),
         Err(_) if started.load(Ordering::SeqCst) => fail_operation(&app, "official"),
         Err(_) => {}
     }
@@ -579,9 +573,10 @@ fn reporter(app: &AppHandle, operation: &str, title: &str) -> ProgressReporter {
     })
 }
 
-fn notify_providers_changed(app: &AppHandle) {
+fn notify_providers_changed(app: &AppHandle, report: Option<&ProviderSyncReport>) {
     tray::refresh(app);
-    let _ = app.emit(progress::PROVIDERS_CHANGED_EVENT, ());
+    // Tray commands have no invoking React component to receive the returned report.
+    let _ = app.emit(progress::PROVIDERS_CHANGED_EVENT, report);
 }
 
 fn fail_operation(app: &AppHandle, operation: &str) {
@@ -608,7 +603,9 @@ fn report_tray_error(app: &AppHandle, error: &str) {
 fn acquire_app_operation() -> Result<MutexGuard<'static, ()>, Box<dyn Error>> {
     match APP_OPERATION.try_lock() {
         Ok(guard) => Ok(guard),
-        Err(TryLockError::WouldBlock) => Err("另一个 CSwitch 操作正在进行".into()),
+        Err(TryLockError::WouldBlock) => {
+            Err("CSwitch 正在执行另一项操作。请等进度窗口关闭后重试。".into())
+        }
         Err(TryLockError::Poisoned(_)) => Err("CSwitch 操作锁状态异常，请重启程序".into()),
     }
 }
@@ -627,7 +624,7 @@ pub(crate) fn operation_error(
         return reason;
     }
     format!(
-        "Codex 目录：{}\n失败阶段：{stage}\n原因：{reason}",
+        "原因：{reason}\n失败阶段：{stage}\nCodex 目录：{}",
         codex_home.display()
     )
 }

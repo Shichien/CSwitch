@@ -24,43 +24,115 @@ pub(crate) fn close_if_running() -> Result<bool, Box<dyn Error>> {
     Ok(closed)
 }
 
-fn assert_no_other_writers() -> Result<(), Box<dyn Error>> {
+// Request only the fields needed to identify the app. Arguments and environment
+// variables can contain prompts and credentials and must not appear in a report.
+fn process_snapshot() -> sysinfo::System {
     let mut system = sysinfo::System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+    );
+    system
+}
+
+fn process_details(system: &sysinfo::System, pid: u32, name: &str, path: Option<&Path>) -> String {
+    let mut lines = vec![format!("{name}（PID {pid}）")];
+    if let Some(process) = system.process(sysinfo::Pid::from_u32(pid)) {
+        if let Some(parent_id) = process.parent() {
+            let parent = system
+                .process(parent_id)
+                .filter(|p| p.start_time() <= process.start_time());
+            lines.push(match parent {
+                Some(p) => format!("父进程：{}（PID {parent_id}）", p.name().to_string_lossy()),
+                None => format!("父进程 PID {parent_id}（名称无法确认）"),
+            });
+        }
+        if process.start_time() > 0
+            && let Some(time) = chrono::DateTime::from_timestamp(process.start_time() as i64, 0)
+        {
+            lines.push(format!(
+                "启动时间：{}",
+                time.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+            ));
+        }
+    }
+    lines.push(match path {
+        Some(path) => format!("程序路径：{}", path.display()),
+        None => "无法读取程序路径，未能确认进程身份".into(),
+    });
+    lines.join("\n")
+}
+
+fn blocked_message(reason: &str, processes: &[String]) -> String {
+    let instruction = if cfg!(windows) {
+        "请在任务管理器的详细信息页核对 PID，保存工作并退出对应程序后重试。若进程反复出现，请检查启动它的终端或编辑器。"
+    } else {
+        "请按 PID 核对进程，保存工作并退出对应程序后重试。若进程反复出现，请检查启动它的终端或编辑器。"
+    };
+    format!(
+        "{reason}。\n{}\n\n为避免同时写入会话记录，已停止本次切换。{instruction}",
+        processes.join("\n\n")
+    )
+}
+
+pub(crate) fn running_writers() -> Vec<String> {
+    let system = process_snapshot();
     let mut writers = Vec::new();
     for process in system.processes().values() {
-        let name = process.name().to_string_lossy().to_ascii_lowercase();
-        if !matches!(name.as_str(), "codex" | "codex.exe" | "codex-desktop") {
+        let name = process.name().to_string_lossy();
+        let lower = name.to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            "codex" | "codex.exe" | "codex-desktop" | "chatgpt" | "chatgpt.exe"
+        ) {
             continue;
         }
-        let Some(path) = process.exe() else {
-            return Err(format!(
-                "检测到 Codex 进程 {}，但系统拒绝读取路径，请关闭该进程后重试",
-                process.pid()
-            )
-            .into());
-        };
-        if is_codex_desktop_process(&name, path) {
-            return Err(format!(
-                "Codex 在关闭后重新启动，进程 {}：{}",
-                process.pid(),
-                path.display()
-            )
-            .into());
+        let desktop = process
+            .exe()
+            .is_some_and(|path| is_codex_desktop_process(&lower, path));
+        if !desktop && matches!(lower.as_str(), "chatgpt" | "chatgpt.exe") {
+            continue;
         }
-        // A CLI/IDE can use the same history. Do not silently mutate underneath it,
-        // and do not kill an unverified terminal session merely because of its name.
-        writers.push(format!("进程 {}：{}", process.pid(), path.display()));
+        let pid = process.pid().as_u32();
+        let kind = if desktop {
+            "桌面端"
+        } else {
+            "其他 Codex 进程"
+        };
+        let details = process_details(&system, pid, &name, process.exe());
+        writers.push((pid, format!("{kind} · {details}")));
     }
-    if writers.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "仍有 Codex CLI、IDE 或后台服务运行，请先关闭后重试：\n{}",
-            writers.join("\n")
-        )
-        .into())
+    writers.sort_by_key(|(pid, _)| *pid);
+    writers.into_iter().map(|(_, text)| text).collect()
+}
+
+fn assert_no_other_writers() -> Result<(), Box<dyn Error>> {
+    let details = running_writers();
+    if details.is_empty() {
+        return Ok(());
     }
+    let reason = format!("仍有 {} 个进程可能在使用 Codex 会话", details.len());
+    Err(blocked_message(&reason, &details).into())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn desktop_timeout(pids: &[u32]) -> String {
+    let system = process_snapshot();
+    let details = pids
+        .iter()
+        .map(|&pid| {
+            let process = system.process(sysinfo::Pid::from_u32(pid));
+            let name = process
+                .map(|p| p.name().to_string_lossy())
+                .unwrap_or(std::borrow::Cow::Borrowed("Codex"));
+            process_details(&system, pid, &name, process.and_then(|p| p.exe()))
+        })
+        .collect::<Vec<_>>();
+    blocked_message("等待 Codex 桌面端退出超时", &details)
 }
 
 fn is_codex_desktop_process(name: &str, executable: &Path) -> bool {
@@ -150,25 +222,36 @@ mod platform {
             return Ok(true);
         }
 
-        let mut force_close_errors = Vec::new();
+        let mut force_close_errors = std::collections::HashMap::new();
         for process in &processes {
             crate::oauth::ensure_login_active()?;
             if let Err(error) = terminate_verified_process(process) {
-                force_close_errors.push(error.to_string());
+                force_close_errors.insert(process.pid, error.to_string());
             }
         }
         if !wait_until_closed(&processes, CLOSE_TIMEOUT)? {
-            let pids = processes
-                .iter()
-                .map(|process| process.pid.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let details = if force_close_errors.is_empty() {
-                String::new()
-            } else {
-                format!("。系统错误：{}", force_close_errors.join("；"))
-            };
-            return Err(format!("Codex 仍在运行，进程号：{pids}{details}").into());
+            let system = super::process_snapshot();
+            let mut remaining = Vec::new();
+            for process in &processes {
+                // A sibling may have exited after the timeout. Only list live handles.
+                if has_exited(&process.handle)? {
+                    continue;
+                }
+                let name = process
+                    .executable
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let mut details =
+                    super::process_details(&system, process.pid, &name, Some(&process.executable));
+                if let Some(error) = force_close_errors.get(&process.pid) {
+                    details.push_str(&format!("\n系统错误：{error}"));
+                }
+                remaining.push(details);
+            }
+            if !remaining.is_empty() {
+                return Err(super::blocked_message("等待 Codex 桌面端退出超时", &remaining).into());
+            }
         }
         Ok(true)
     }
@@ -197,7 +280,17 @@ mod platform {
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
             if (name.eq_ignore_ascii_case("Codex.exe") || name.eq_ignore_ascii_case("ChatGPT.exe"))
-                && let Some(process) = process_identity(entry.th32ProcessID)?
+                && let Some(process) = process_identity(entry.th32ProcessID).map_err(|error| {
+                    let system = super::process_snapshot();
+                    let pid = entry.th32ProcessID;
+                    let path = system
+                        .process(sysinfo::Pid::from_u32(pid))
+                        .and_then(|p| p.exe());
+                    super::blocked_message(
+                        &format!("无法确认进程身份，系统返回 {error}"),
+                        &[super::process_details(&system, pid, &name, path)],
+                    )
+                })?
                 && is_codex_desktop_process(&name, &process.executable)
             {
                 found.push(process);
@@ -458,7 +551,10 @@ mod platform {
         }
         signal_processes("-KILL")?;
         if !wait_until_closed(CLOSE_TIMEOUT)? {
-            return Err("Codex 仍在运行".into());
+            let remaining = find_codex_processes()?;
+            if !remaining.is_empty() {
+                return Err(super::desktop_timeout(&remaining).into());
+            }
         }
         Ok(true)
     }
@@ -474,9 +570,10 @@ mod platform {
                     found.push(process.pid().as_u32());
                 }
             } else if name.eq_ignore_ascii_case("codex") || name.eq_ignore_ascii_case("chatgpt") {
-                return Err(format!(
-                    "读取 Codex 桌面进程 {} 路径失败，请检查应用权限",
-                    process.pid()
+                let details = super::process_details(&system, process.pid().as_u32(), &name, None);
+                return Err(super::blocked_message(
+                    "无法读取桌面进程路径，请检查应用权限",
+                    &[details],
                 )
                 .into());
             }
@@ -490,11 +587,16 @@ mod platform {
                 .args([signal, &pid.to_string()])
                 .output()?;
             if !output.status.success() && find_codex_processes()?.contains(&pid) {
-                return Err(format!(
-                    "结束 Codex 进程 {pid} 失败：{}",
+                let system = super::process_snapshot();
+                let path = system
+                    .process(sysinfo::Pid::from_u32(pid))
+                    .and_then(|p| p.exe());
+                let details = super::process_details(&system, pid, "Codex", path);
+                let reason = format!(
+                    "退出请求失败，系统返回 {}",
                     String::from_utf8_lossy(&output.stderr).trim()
-                )
-                .into());
+                );
+                return Err(super::blocked_message(&reason, &[details]).into());
             }
         }
         Ok(())
@@ -534,7 +636,10 @@ mod platform {
         }
         signal_processes("-KILL")?;
         if !wait_until_closed(CLOSE_TIMEOUT)? {
-            return Err("Codex 仍在运行".into());
+            let remaining = find_codex_processes()?;
+            if !remaining.is_empty() {
+                return Err(super::desktop_timeout(&remaining).into());
+            }
         }
         Ok(true)
     }
@@ -560,7 +665,15 @@ mod platform {
             let executable = match fs::read_link(process_dir.join("exe")) {
                 Ok(path) => path,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(format!("读取 Codex 进程 {pid} 路径失败：{error}").into()),
+                Err(error) => {
+                    let details =
+                        super::process_details(&super::process_snapshot(), pid, name.trim(), None);
+                    return Err(super::blocked_message(
+                        &format!("读取进程路径失败，系统返回 {error}"),
+                        &[details],
+                    )
+                    .into());
+                }
             };
             if is_codex_desktop_process(name.trim(), &executable) {
                 found.push(pid);
@@ -575,11 +688,16 @@ mod platform {
                 .args([signal, &pid.to_string()])
                 .output()?;
             if !output.status.success() && find_codex_processes()?.contains(&pid) {
-                return Err(format!(
-                    "结束 Codex 进程 {pid} 失败：{}",
+                let system = super::process_snapshot();
+                let path = system
+                    .process(sysinfo::Pid::from_u32(pid))
+                    .and_then(|p| p.exe());
+                let details = super::process_details(&system, pid, "Codex", path);
+                let reason = format!(
+                    "退出请求失败，系统返回 {}",
                     String::from_utf8_lossy(&output.stderr).trim()
-                )
-                .into());
+                );
+                return Err(super::blocked_message(&reason, &[details]).into());
             }
         }
         Ok(())
@@ -604,6 +722,23 @@ mod platform {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn process_report_identifies_each_blocker_without_command_lines() {
+        let system = process_snapshot();
+        let me = std::process::id();
+        let details = process_details(&system, me, "codex", Some(Path::new("/example/bin/codex")));
+        let unknown = process_details(&system, 123456789, "codex.exe", None);
+        let report = blocked_message("等待退出超时", &[details, unknown]);
+        assert!(report.contains(&format!("codex（PID {me}）")));
+        assert!(report.contains("父进程"));
+        assert!(report.contains("/example/bin/codex"));
+        assert!(report.contains("codex.exe（PID 123456789）"));
+        assert!(report.contains("无法读取程序路径"));
+        assert!(report.find("PID").unwrap() < report.find("保存工作").unwrap());
+        assert!(report.contains("重试"));
+        assert!(!report.contains("process_report_identifies_each_blocker"));
+    }
 
     #[test]
     fn recognizes_only_desktop_installations() {

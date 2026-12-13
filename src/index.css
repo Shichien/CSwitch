@@ -143,7 +143,6 @@ button:disabled {
 .provider-meta,
 .dialog-heading,
 .dialog-actions,
-.notice,
 .active-badge {
   display: flex;
   align-items: center;
@@ -812,45 +811,63 @@ main {
 
 .notice {
   position: fixed;
-  z-index: 40;
+  z-index: 50;
   top: 12px;
   left: 50%;
-  gap: 8px;
-  width: min(calc(100% - 24px), 600px);
-  min-height: 40px;
-  padding: 9px 12px;
-  border: 1px solid;
-  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  width: min(calc(100% - 24px), 560px);
+  max-height: min(75vh, 460px);
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, currentColor 38%, var(--border));
+  border-radius: 10px;
+  background: var(--surface);
   box-shadow: var(--shadow);
   font-size: 13px;
-  line-height: 1.4;
+  line-height: 1.5;
   transform: translateX(-50%);
   animation: notice-enter 180ms ease-out both;
 }
 
 @keyframes notice-enter {
-  from {
-    opacity: 0;
-    transform: translate(-50%, -8px) scale(0.985);
-  }
+  from { opacity: 0; transform: translate(-50%, -8px) scale(0.985); }
 }
 
-.notice span {
-  min-width: 0;
+.notice.success { color: var(--green); background: var(--green-soft); }
+.notice.warning { color: var(--amber); }
+.notice.error { color: var(--red); }
+.notice-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 11px 13px;
   overflow-wrap: anywhere;
+  user-select: text;
 }
-
-.notice.error {
-  border-color: color-mix(in srgb, var(--red) 58%, var(--border));
-  background: var(--red-soft);
-  color: var(--red);
+.notice-heading { display: flex; gap: 8px; align-items: flex-start; }
+.notice-heading svg { flex: none; margin-top: 1px; }
+.notice-heading strong { min-width: 0; font-weight: 600; color: var(--text); }
+.notice.success strong { color: inherit; }
+.notice-detail { margin-top: 6px; white-space: pre-wrap; color: var(--text); }
+.notice-actions {
+  flex: none;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-top: 1px solid var(--border);
+  padding: 5px 8px;
 }
-
-.notice.success {
-  border-color: color-mix(in srgb, var(--green) 58%, var(--border));
-  background: var(--green-soft);
-  color: var(--green);
+.notice-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--link);
 }
+.notice-actions button:first-child { color: var(--text); }
+.notice-actions button:hover { background: var(--surface-muted); }
 
 .dialog-backdrop {
   position: fixed;
