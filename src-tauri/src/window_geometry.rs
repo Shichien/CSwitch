@@ -227,10 +227,10 @@ mod tests {
     #[test]
     fn restore_preserves_user_bounds_on_unchanged_display() {
         let geometry =
-            restore_geometry([120, 80], [680, 500], [0, 0], [1920, 1040], 1.0, [16, 39]).unwrap();
+            restore_geometry([120, 80], [980, 620], [0, 0], [1920, 1040], 1.0, [16, 39]).unwrap();
         assert_eq!(
             (geometry.x, geometry.y, geometry.width, geometry.height),
-            (120, 80, 680, 500)
+            (120, 80, 980, 620)
         );
     }
 
