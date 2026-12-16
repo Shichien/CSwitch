@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const PROFILE_DIR: &str = "cswitch-profiles";
 const LEGACY_PROFILE_DIR: &str = "qpp-profiles";
 const PROVIDERS_FILE: &str = "providers.json";
+const CATALOG_ARCHIVE: &str = ".catalog-archive";
 const PROVIDERS_DIR: &str = "providers";
 const SETTINGS_FILE: &str = "settings.json";
 const CURRENT_FILE: &str = "current";
@@ -535,16 +536,43 @@ impl ProfileStore {
             .ok_or_else(|| format!("供应商不存在：{id}"))?;
         let directory = self.provider_dir(id);
         let directory_key = catalog_path_key(&directory)?;
-        if let Some(path) = self
-            .catalog_references(Some(id))?
+        let refs = self.catalog_references(Some(id))?;
+        if refs
+            .configs
             .iter()
-            .find(|path| path.starts_with(&directory_key))
+            .any(|path| path.starts_with(&directory_key))
         {
-            return Err(format!(
-                "配置或恢复备份仍引用供应商模型目录 {}，请先解除该引用再删除供应商",
-                path.display()
-            )
-            .into());
+            return Err("当前配置或其他配置仍在使用该供应商的模型，请先切换或解除引用".into());
+        }
+        let retained: Vec<_> = refs
+            .backups
+            .into_iter()
+            .filter(|path| path.starts_with(&directory_key))
+            .collect();
+        if !retained.is_empty() {
+            // Backups must remain byte-identical for recovery. Keep their catalogs in place.
+            // The marker is inert until the registry commit, after which cleanup can retry.
+            for path in &retained {
+                validate_catalog_file(
+                    path.file_name()
+                        .and_then(|v| v.to_str())
+                        .unwrap_or_default(),
+                )?;
+                if !path.is_file()
+                    || path
+                        .ancestors()
+                        .take_while(|p| p.starts_with(&directory_key))
+                        .any(Path::is_symlink)
+                {
+                    return Err("无法安全保留历史备份引用的模型文件，已取消删除".into());
+                }
+            }
+            atomic_write_private(&directory.join(CATALOG_ARCHIVE), b"1")?;
+            registry.providers.remove(index);
+            self.save_registry(&registry)?;
+            return prune_catalog_archive(&directory, &retained).map_err(|error| {
+                format!("供应商已从列表移除，文件清理未完成，将在下次刷新时重试：{error}").into()
+            });
         }
         let tombstone = self
             .root
@@ -569,7 +597,7 @@ impl ProfileStore {
     pub fn cleanup(&self) -> Result<(), Box<dyn Error>> {
         self.recover_deletions()?;
         let registry = self.load_registry()?;
-        let catalogs = self.catalog_references(None)?;
+        let catalogs = self.catalog_references(None)?.all();
         let root = self.root.join(PROVIDERS_DIR);
         if !root.exists() {
             return Ok(());
@@ -593,6 +621,11 @@ impl ProfileStore {
                     }
                     fs::remove_dir_all(entry.path())?;
                 }
+            } else if entry.file_type()?.is_dir()
+                && !registry.providers.iter().any(|record| record.id == name)
+                && entry.path().join(CATALOG_ARCHIVE).is_file()
+            {
+                prune_catalog_archive(&entry.path(), &catalogs)?;
             }
         }
         for record in &registry.providers {
@@ -643,7 +676,7 @@ impl ProfileStore {
     fn catalog_references(
         &self,
         deleting_provider: Option<&str>,
-    ) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    ) -> Result<CatalogReferences, Box<dyn Error>> {
         let home = self.root.parent().ok_or("供应商目录缺少父目录")?;
         let mut configs = vec![
             home.join("config.toml"),
@@ -670,6 +703,7 @@ impl ProfileStore {
                 configs.push(self.record_dir(&record)?.join("config.toml"));
             }
         }
+        let backup_start = configs.len();
         for root in [home.join("cswitch-backups"), home.join("qpp-backups")] {
             if !root.exists() {
                 continue;
@@ -682,8 +716,8 @@ impl ProfileStore {
                 }
             }
         }
-        let mut result = Vec::new();
-        for source in configs {
+        let mut result = CatalogReferences::default();
+        for (index, source) in configs.into_iter().enumerate() {
             let Some(bytes) = read_optional(&source)? else {
                 continue;
             };
@@ -696,7 +730,12 @@ impl ProfileStore {
                 .and_then(toml_edit::Item::as_str)
             {
                 let path = Path::new(path);
-                result.push(catalog_path_key(&if path.is_absolute() {
+                let paths = if index < backup_start {
+                    &mut result.configs
+                } else {
+                    &mut result.backups
+                };
+                paths.push(catalog_path_key(&if path.is_absolute() {
                     path.to_path_buf()
                 } else {
                     home.join(path)
@@ -960,6 +999,38 @@ fn prune_generations_preserving(
         }
     }
     sync_directory(generations)
+}
+
+#[derive(Default)]
+struct CatalogReferences {
+    configs: Vec<PathBuf>,
+    backups: Vec<PathBuf>,
+}
+
+impl CatalogReferences {
+    fn all(mut self) -> Vec<PathBuf> {
+        self.configs.append(&mut self.backups);
+        self.configs
+    }
+}
+
+fn prune_catalog_archive(directory: &Path, catalogs: &[PathBuf]) -> Result<(), Box<dyn Error>> {
+    let key = catalog_path_key(directory)?;
+    if !catalogs.iter().any(|path| path.starts_with(&key)) {
+        return Ok(fs::remove_dir_all(directory)?);
+    }
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            prune_catalog_archive(&path, catalogs)?;
+        } else if entry.file_name() != CATALOG_ARCHIVE
+            && !catalogs.contains(&catalog_path_key(&path)?)
+        {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }
 
 fn catalog_path_key(path: &Path) -> Result<PathBuf, Box<dyn Error>> {
@@ -1465,6 +1536,60 @@ mod generation_regression_tests {
                 "unreferenced catalog should be collected"
             );
         }
+    }
+
+    #[test]
+    fn backup_only_delete_retains_catalog_until_last_reference_expires() {
+        let home = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(home.path());
+        let bytes = br#"{"models":[]}"#;
+        let record = store
+            .save_provider(
+                None,
+                "fixture",
+                "https://fixture.test",
+                b"auth",
+                Some(bytes),
+                b"# fixture",
+            )
+            .unwrap();
+        let root = store.provider_dir(&record.id);
+        let generation = store.record_dir(&record).unwrap();
+        let catalog = generation.join("models-current.json");
+        let config = format!("model_catalog_json = '{}'\n", catalog.display());
+        let before = home.path().join("cswitch-backups/one/config.toml");
+        let after = home.path().join("qpp-backups/two/config.applied.toml");
+        for source in [&before, &after] {
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(source, &config).unwrap();
+        }
+        fs::remove_file(&catalog).unwrap();
+        assert!(store.delete_provider(&record.id).is_err());
+        assert_eq!(store.list_providers().unwrap(), vec![record.clone()]);
+        fs::write(&catalog, bytes).unwrap();
+        store
+            .update_provider_snapshot(&record.id, b"# new", b"new")
+            .unwrap();
+        let current = store
+            .record_dir(&store.list_providers().unwrap()[0])
+            .unwrap();
+        // An interrupted attempt before the registry commit must leave the provider intact.
+        fs::write(root.join(CATALOG_ARCHIVE), b"1").unwrap();
+        store.cleanup().unwrap();
+        assert_eq!(store.load_provider(&record.id).unwrap().auth, b"new");
+        store.delete_provider(&record.id).unwrap();
+        assert!(store.list_providers().unwrap().is_empty());
+        assert!(!current.exists());
+        assert!(!generation.join("auth.json").exists());
+        assert!(!generation.join("config.toml").exists());
+        for source in [before, after] {
+            store.cleanup().unwrap();
+            assert_eq!(fs::read(&catalog).unwrap(), bytes);
+            assert_eq!(fs::read_to_string(&source).unwrap(), config);
+            fs::remove_file(source).unwrap();
+        }
+        store.cleanup().unwrap();
+        assert!(!root.exists());
     }
 
     #[test]

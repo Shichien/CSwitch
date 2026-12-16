@@ -486,14 +486,21 @@ fn switching_providers_updates_auth_catalog_model_and_active_marker() {
     );
     assert!(second_document.contains_key("model_catalog_json"));
     assert!(delete_provider_inner(codex_home, &second.id).is_err());
-    // Saved configuration backups retain references to the first catalog.
-    assert!(delete_provider_inner(codex_home, &first.id).is_err());
+    let catalog = Path::new(first_document["model_catalog_json"].as_str().unwrap());
+    let original = fs::read(catalog).unwrap();
+    delete_provider_inner(codex_home, &first.id).expect("backup-only reference");
+    ProfileStore::new(codex_home).cleanup().unwrap();
+    assert_eq!(fs::read(catalog).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(codex_home.join("config.toml")).unwrap(),
+        second_config
+    );
     assert_eq!(
         ProfileStore::new(codex_home)
             .list_providers()
             .unwrap()
             .len(),
-        2
+        1
     );
 
     let saved_official = ProfileStore::new(codex_home)

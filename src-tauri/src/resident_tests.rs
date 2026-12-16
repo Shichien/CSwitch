@@ -365,7 +365,7 @@ fn resident_switches_catalog_without_touching_auth_or_history() {
         .unwrap();
     }
     // Deleting an inactive card must not stop the shared listener originally started for A.
-    assert!(delete_provider_inner(home, &pa.id).is_err());
+    delete_provider_inner(home, &pa.id).expect("delete inactive provider A");
     let login = oauth::begin_login().unwrap();
     switch_to_official_with_progress(home, &ProgressReporter::default()).unwrap();
     drop(login);

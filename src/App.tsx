@@ -888,7 +888,7 @@ function App() {
       {deletingProvider && (
         <ConfirmDialog
           title="删除供应商"
-          message={`确定删除 ${deletingProvider.name} 吗？保存的 API Key 和模型目录会一并删除。`}
+          message={`确定删除 ${deletingProvider.name} 吗？将删除供应商保存的 API Key 和配置，仅保留历史备份仍需的模型文件。`}
           confirmLabel="删除"
           destructive
           busy={busy === "delete"}
