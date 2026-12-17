@@ -22,7 +22,7 @@ pub fn fetch_with_auth(
     let client = crate::network::blocking_builder(MODELS_TIMEOUT)?
         .user_agent(concat!("CSwitch/", env!("CARGO_PKG_VERSION")))
         .build()?;
-    let base = api_url.trim_end_matches('/');
+    let base = crate::config::api_base(api_url);
     let endpoints = if base.ends_with("/v1") {
         vec![format!("{base}/models")]
     } else {
@@ -187,7 +187,7 @@ pub(crate) fn default_for_unsupported_none(
 
 #[cfg(test)]
 fn models_endpoint(api_url: &str) -> String {
-    let base = api_url.trim_end_matches('/');
+    let base = crate::config::api_base(api_url);
     if base.ends_with("/v1") {
         format!("{base}/models")
     } else {

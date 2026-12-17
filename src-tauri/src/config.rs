@@ -89,7 +89,17 @@ pub(crate) fn normalize_api_url(input: &str) -> Result<String, Box<dyn Error>> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("API URL 不能包含用户名或密码".into());
     }
-    Ok(parsed.as_str().trim_end_matches('/').to_string())
+    Ok(api_base(parsed.as_str()).to_string())
+}
+
+/// Collapse only repeated trailing version segments, preserving the host and tenant path.
+pub(crate) fn api_base(input: &str) -> &str {
+    let mut base = input.trim_end_matches('/');
+    let path_start = base.find("://").map_or(0, |i| i + 3);
+    while base[path_start..].ends_with("/v1/v1") {
+        base = &base[..base.len() - 3];
+    }
+    base
 }
 
 pub(crate) fn validate_api_key(input: &str) -> Result<&str, Box<dyn Error>> {

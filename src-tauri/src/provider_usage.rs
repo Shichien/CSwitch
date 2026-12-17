@@ -354,7 +354,7 @@ fn missing_endpoint(status: reqwest::StatusCode) -> bool {
 }
 
 fn sub2api_endpoint(api_url: &str) -> String {
-    let base = api_url.trim_end_matches('/');
+    let base = crate::config::api_base(api_url);
     if base.ends_with("/v1") {
         format!("{base}/usage")
     } else {
@@ -363,7 +363,7 @@ fn sub2api_endpoint(api_url: &str) -> String {
 }
 
 fn new_api_endpoint(api_url: &str) -> String {
-    let base = api_url.trim_end_matches('/');
+    let base = crate::config::api_base(api_url);
     let root = base.strip_suffix("/v1").unwrap_or(base);
     format!("{root}/api/usage/token/")
 }

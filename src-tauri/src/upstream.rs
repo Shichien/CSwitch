@@ -120,6 +120,8 @@ fn probe_protocol(
                 .to_ascii_lowercase();
             (matches!(status.as_u16(), 400 | 422)
                 && (error["param"] == "model"
+                    || message.ends_with("model must be a nonempty string")
+                    || message.ends_with("model must be a non-empty string")
                     || (message.contains("model")
                         && (message.contains("required") || message.contains("missing")))))
                 || (status.is_success()
@@ -140,7 +142,7 @@ fn probe_protocol(
 }
 
 fn endpoint_candidates(api_url: &str, protocol: &str) -> Vec<String> {
-    let base = api_url.trim_end_matches('/');
+    let base = crate::config::api_base(api_url);
     let suffix = match protocol {
         "responses" => "responses",
         "chat" => "chat/completions",
@@ -151,8 +153,8 @@ fn endpoint_candidates(api_url: &str, protocol: &str) -> Vec<String> {
     if base.ends_with("/v1") {
         candidates.push(format!("{base}/{suffix}"));
     } else {
-        candidates.push(format!("{base}/{suffix}"));
         candidates.push(format!("{base}/v1/{suffix}"));
+        candidates.push(format!("{base}/{suffix}"));
     }
     candidates
 }
@@ -168,14 +170,41 @@ mod tests {
         assert_eq!(
             endpoint_candidates("https://api.example.com", "responses"),
             [
-                "https://api.example.com/responses",
-                "https://api.example.com/v1/responses"
+                "https://api.example.com/v1/responses",
+                "https://api.example.com/responses"
             ]
         );
         assert_eq!(
             endpoint_candidates("https://api.example.com/v1", "chat"),
             ["https://api.example.com/v1/chat/completions"]
         );
+    }
+
+    #[test]
+    fn collapses_only_trailing_version_segments() {
+        let url =
+            crate::config::normalize_api_url(" https://example.com/v1/team/v1/v1/v1/ ").unwrap();
+        assert_eq!(url, "https://example.com/v1/team/v1");
+        assert_eq!(crate::config::api_base("https://v1/v1"), "https://v1/v1");
+        assert_eq!(
+            endpoint_candidates("https://example.com/v1/v1/", "responses"),
+            ["https://example.com/v1/responses"]
+        );
+    }
+
+    #[test]
+    fn recognizes_nonempty_model_error_on_first_versioned_request() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let handle = thread::spawn(move || {
+            let request = server.recv().unwrap();
+            assert_eq!(request.url(), "/v1/responses");
+            request.respond(Response::from_string(r#"{"error":{"param":null,"message":"invalid request: model must be a nonempty string","type":"invalid_request_error"}}"#).with_status_code(StatusCode(400))).unwrap();
+        });
+        let result = detect(&base, "fixture").unwrap();
+        assert_eq!(result.inference_endpoint, format!("{base}/v1/responses"));
+        assert!(!result.routing_required);
+        handle.join().unwrap();
     }
 
     #[test]

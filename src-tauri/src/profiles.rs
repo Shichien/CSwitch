@@ -271,7 +271,7 @@ impl ProfileStore {
         catalog: Option<&[u8]>,
         config: &[u8],
     ) -> Result<ProviderRecord, Box<dyn Error>> {
-        let inference_endpoint = format!("{}/responses", api_url.trim_end_matches('/'));
+        let inference_endpoint = format!("{}/responses", crate::config::api_base(api_url));
         self.save_provider_with_routing(
             id,
             name,
