@@ -105,4 +105,5 @@ export interface ProviderDraft {
   name: string;
   apiUrl: string;
   apiKey: string;
+  protocol: string;
 }

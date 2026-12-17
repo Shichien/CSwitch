@@ -960,7 +960,25 @@ main {
   font-size: 13px;
 }
 
-.provider-field input:focus-visible { outline: none; }
+.provider-field input:focus-visible,
+.provider-field select:focus-visible { outline: none; }
+
+.provider-field select {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.provider-field select option {
+  background: var(--surface);
+  color: var(--text);
+}
 .provider-field input::placeholder { color: var(--text-muted); }
 .provider-field input[type="password"]::-ms-reveal { display: none; }
 

@@ -23,6 +23,7 @@ export const cswitchApi = {
       name: draft.name,
       apiUrl: draft.apiUrl,
       apiKey: draft.apiKey,
+      protocol: draft.protocol,
     }),
   refreshProviderModels: (providerId: string) => invoke<ProviderState>("refresh_provider_models", { providerId }),
   activateProvider: (providerId: string) =>

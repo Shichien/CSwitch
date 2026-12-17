@@ -295,6 +295,7 @@ async fn save_provider(
     name: String,
     api_url: String,
     api_key: String,
+    protocol: Option<String>,
 ) -> Result<SavedProvider, String> {
     let progress = reporter(&app, "save", "保存供应商");
     let codex_home = resolve_codex_home().map_err(resolve_home_error)?;
@@ -317,6 +318,7 @@ async fn save_provider(
             &name,
             &api_url,
             &api_key,
+            protocol.as_deref(),
         )
         .map_err(|error| operation_error(&task_home, "验证并保存供应商", error))
     })

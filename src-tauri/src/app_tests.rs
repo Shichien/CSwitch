@@ -685,6 +685,7 @@ fn chat_only_provider_waits_for_confirmation_without_changing_live_files() {
         "Chat 上游",
         &format!("http://{address}"),
         "fixture-key",
+        None,
     )
     .expect("save provider");
     handle.join().expect("join server");

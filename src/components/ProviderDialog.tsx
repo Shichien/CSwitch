@@ -1,4 +1,4 @@
-import { Eye, EyeOff, Globe2, KeyRound, Tag, X } from "lucide-react";
+import { Eye, EyeOff, Globe2, KeyRound, Tag, Waypoints, X } from "lucide-react";
 import { FormEvent, useEffect, useState } from "react";
 import type { ProviderDraft, ProviderSummary } from "../types";
 
@@ -18,18 +18,20 @@ export function ProviderDialog({
   const [name, setName] = useState("");
   const [apiUrl, setApiUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [protocol, setProtocol] = useState("");
   const [showKey, setShowKey] = useState(false);
 
   useEffect(() => {
     setName(provider?.name ?? "");
     setApiUrl(provider?.apiUrl ?? "");
     setApiKey("");
+    setProtocol(provider?.protocol ?? "");
     setShowKey(false);
   }, [provider]);
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    onSubmit({ name, apiUrl, apiKey });
+    onSubmit({ name, apiUrl, apiKey, protocol });
   };
 
   return (
@@ -85,6 +87,22 @@ export function ProviderDialog({
             value={apiUrl}
             onChange={(event) => setApiUrl(event.target.value)}
           />
+        </div>
+
+        <label htmlFor="provider-protocol">协议</label>
+        <div className="provider-field">
+          <Waypoints size={16} aria-hidden="true" />
+          <select
+            id="provider-protocol"
+            disabled={busy}
+            value={protocol}
+            onChange={(event) => setProtocol(event.target.value)}
+          >
+            <option value="">自动识别</option>
+            <option value="openai_responses">Responses</option>
+            <option value="openai_chat">Chat Completions</option>
+            <option value="anthropic_messages">Anthropic Messages</option>
+          </select>
         </div>
 
         <label htmlFor="api-key">API Key</label>

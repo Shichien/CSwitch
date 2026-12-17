@@ -308,6 +308,7 @@ pub(crate) fn save_provider_inner(
     name: &str,
     api_url: &str,
     api_key: &str,
+    protocol: Option<&str>,
 ) -> Result<SavedProvider, Box<dyn Error>> {
     ensure_provider_migration(codex_home)?;
     let name = validate_provider_name(name)?;
@@ -317,7 +318,13 @@ pub(crate) fn save_provider_inner(
         .map(|id| profiles.load_provider(id))
         .transpose()?;
     let key = provider_api_key(existing.as_ref(), &api_url, api_key)?;
-    let detection = upstream::detect(&api_url, &key)?;
+    let forced_protocol = protocol
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "auto");
+    let detection = match forced_protocol {
+        Some(protocol) => upstream::detect_protocol(&api_url, &key, protocol)?,
+        None => upstream::detect(&api_url, &key)?,
+    };
     let catalog = model_catalog::fetch_with_auth(&api_url, &key, detection.anthropic_auth)?;
     let source = existing
         .as_ref()
