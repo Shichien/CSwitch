@@ -1,7 +1,9 @@
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::Instant;
 
 const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Debug)]
@@ -69,7 +71,7 @@ pub fn fetch_with_auth(
                 models.push(id.to_string());
             }
             if payload["has_more"] != true {
-                return build_from_public_catalog(models, &client);
+                return build_from_public_catalog(models, &client, base, public_registry);
             }
             let cursor = payload["last_id"]
                 .as_str()
@@ -84,30 +86,193 @@ pub fn fetch_with_auth(
     Err("供应商的 /v1/models 与 /models 均不存在".into())
 }
 
+const DEFAULT_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+#[derive(serde::Deserialize)]
+struct Provider {
+    api: Option<String>,
+    models: BTreeMap<String, Model>,
+}
+
+#[derive(serde::Deserialize)]
+struct Model {
+    canonical_model_id: Option<String>,
+    #[serde(default)]
+    reasoning_options: Vec<ReasoningOption>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReasoningOption {
+    r#type: String,
+    #[serde(default)]
+    values: Vec<String>,
+}
+
+type Registry = BTreeMap<String, Provider>;
+
+#[cfg(not(test))]
+use self::registry as public_registry;
+
+#[cfg(test)]
+fn public_registry(_: &reqwest::blocking::Client) -> Result<Arc<Registry>, Box<dyn Error>> {
+    Ok(Arc::new(Registry::new()))
+}
+
+fn registry(client: &reqwest::blocking::Client) -> Result<Arc<Registry>, Box<dyn Error>> {
+    static CACHE: Mutex<Option<(Instant, Arc<Registry>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().map_err(|_| "模型库缓存锁异常")?;
+    if let Some((time, data)) = &*cache
+        && time.elapsed() < Duration::from_secs(3600)
+    {
+        return Ok(data.clone());
+    }
+    let data = Arc::new(
+        client
+            .get("https://models.dev/api.json")
+            .send()
+            .and_then(|response| response.error_for_status())
+            .and_then(|response| response.json::<Registry>())
+            .map_err(|e| format!("读取 models.dev 模型库失败：{e}"))?,
+    );
+    *cache = Some((Instant::now(), data.clone()));
+    Ok(data)
+}
+
+fn reasoning(slug: &str, efforts: &[&str]) -> Value {
+    let levels = efforts
+        .iter()
+        .map(|effort| json!({"effort": effort, "description": effort}))
+        .collect::<Vec<_>>();
+    let mut info = json!({"slug":slug, "supported_reasoning_levels": levels});
+    if let Some(default) = ["medium", "low", "high"]
+        .into_iter()
+        .find(|e| efforts.contains(e))
+        .or_else(|| efforts.first().copied())
+    {
+        info["default_reasoning_level"] = json!(default);
+    }
+    info
+}
+
+fn registry_models(registry: &Registry, base: &str, ids: &[String]) -> Vec<Value> {
+    let endpoint = |url: &str| {
+        url.trim_end_matches('/')
+            .trim_end_matches("/v1")
+            .to_ascii_lowercase()
+    };
+    let base = endpoint(base);
+    let mut matches = BTreeMap::new();
+    let wanted = ids
+        .iter()
+        .map(|id| id.trim().to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    for (provider, entry) in registry {
+        let same_api = entry
+            .api
+            .as_deref()
+            .is_some_and(|url| endpoint(url) == base);
+        for (id, model) in &entry.models {
+            let qualified = format!("{provider}/{id}");
+            for key in [
+                Some(id.as_str()),
+                Some(qualified.as_str()),
+                model.canonical_model_id.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let normalized = key.to_ascii_lowercase();
+                if !wanted.contains(&normalized) {
+                    continue;
+                }
+                let efforts = model
+                    .reasoning_options
+                    .iter()
+                    .filter(|o| o.r#type == "effort")
+                    .flat_map(|o| &o.values)
+                    .map(String::as_str)
+                    .filter(|e| matches!(*e, "none" | "minimal") || DEFAULT_EFFORTS.contains(e))
+                    .collect::<Vec<_>>();
+                // Prefer the actual endpoint, then the publisher, then exact reseller IDs.
+                let native = model
+                    .canonical_model_id
+                    .as_deref()
+                    .and_then(|name| name.split_once('/'))
+                    .is_some_and(|(owner, _)| owner == provider);
+                let rank = (
+                    same_api && key == id,
+                    key == qualified,
+                    native,
+                    key == id,
+                    !efforts.is_empty(),
+                );
+                if matches
+                    .get(&normalized)
+                    .is_none_or(|(previous, _)| rank > *previous)
+                {
+                    matches.insert(normalized, (rank, efforts));
+                }
+            }
+        }
+    }
+    ids.iter()
+        .filter_map(|id| {
+            matches
+                .get(&id.trim().to_ascii_lowercase())
+                .map(|(_, efforts)| reasoning(id.trim(), efforts))
+        })
+        .collect()
+}
+
 fn build_from_public_catalog(
     ids: Vec<String>,
     client: &reqwest::blocking::Client,
+    base: &str,
+    load_registry: impl FnOnce(&reqwest::blocking::Client) -> Result<Arc<Registry>, Box<dyn Error>>,
 ) -> Result<ModelCatalog, Box<dyn Error>> {
-    if !ids.iter().any(|id| id.trim().starts_with("gpt-")) {
-        return build(ids);
+    let mut known = Vec::new();
+    if ids.iter().any(|id| id.trim().starts_with("gpt-")) {
+        #[derive(serde::Deserialize)]
+        struct Catalog {
+            models: Vec<Value>,
+        }
+        // The provider key is attached only to the provider request, never to the client.
+        let url = "https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json";
+        let catalog = client
+            .get(url)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .and_then(|response| response.error_for_status())
+            .and_then(|response| response.json::<Catalog>())
+            .map_err(|e| format!("读取 OpenAI 官方模型目录失败：{e}"))?;
+        known = catalog.models;
     }
-    #[derive(serde::Deserialize)]
-    struct Catalog {
-        models: Vec<Value>,
+    let missing = ids
+        .iter()
+        .filter(|id| {
+            !known
+                .iter()
+                .any(|m| m["slug"] == id.trim() && has_levels(m))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        known.extend(registry_models(
+            load_registry(client)?.as_ref(),
+            base,
+            &missing,
+        ));
     }
-    // The provider key is attached only to the provider request, never to the client.
-    let url =
-        "https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json";
-    let catalog = client
-        .get(url)
-        .timeout(Duration::from_secs(8))
-        .send()
-        .and_then(|response| response.error_for_status())
-        .and_then(|response| response.json::<Catalog>())
-        .map_err(|e| format!("读取 OpenAI 官方模型目录失败：{e}"))?;
-    build_with_reasoning(ids, &catalog.models)
+    build_with_reasoning(ids, &known)
 }
 
+fn has_levels(model: &Value) -> bool {
+    model["supported_reasoning_levels"]
+        .as_array()
+        .is_some_and(|levels| !levels.is_empty())
+}
+
+#[cfg(test)]
 pub fn build<I>(model_ids: I) -> Result<ModelCatalog, Box<dyn Error>>
 where
     I: IntoIterator<Item = String>,
@@ -133,27 +298,37 @@ where
         return Err("模型列表中没有可用的模型 ID".into());
     }
 
+    // Preserve source priority, but never let an empty cache entry hide published levels.
+    let mut by_slug = BTreeMap::new();
+    for known in known_models {
+        if let Some(slug) = known["slug"].as_str() {
+            let entry = by_slug.entry(slug).or_insert(known);
+            if !has_levels(entry) && has_levels(known) {
+                *entry = known;
+            }
+        }
+    }
     let models = model_ids
         .iter()
         .map(|model| {
             let mut info = model_info(model);
-            // An ID-only cache entry must not hide a later exact match with usable levels.
-            if let Some(known) = known_models.iter().find(|known| {
-                known["slug"] == *model
-                    && known["supported_reasoning_levels"]
-                        .as_array()
-                        .is_some_and(|levels| !levels.is_empty())
-            }) {
-                for field in [
-                    "supported_reasoning_levels",
-                    "default_reasoning_level",
-                    "supports_reasoning_summary_parameter",
-                    "default_reasoning_summary",
-                    "supports_reasoning_effort_updates",
-                ] {
-                    if let Some(value) = known.get(field) {
-                        info[field] = value.clone();
-                    }
+            let defaults;
+            let known = match by_slug.get(model.as_str()).copied() {
+                Some(entry) => entry,
+                None => {
+                    defaults = reasoning(model, &DEFAULT_EFFORTS);
+                    &defaults
+                }
+            };
+            for field in [
+                "supported_reasoning_levels",
+                "default_reasoning_level",
+                "supports_reasoning_summary_parameter",
+                "default_reasoning_summary",
+                "supports_reasoning_effort_updates",
+            ] {
+                if let Some(value) = known.get(field) {
+                    info[field] = value.clone();
                 }
             }
             info
@@ -223,16 +398,79 @@ mod tests {
     use std::thread;
     use tiny_http::{Header, Response, Server};
 
+    fn assert_defaults(model: &Value) {
+        let levels = model["supported_reasoning_levels"].as_array().unwrap();
+        assert_eq!(
+            levels
+                .iter()
+                .map(|v| v["effort"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(model["default_reasoning_level"], "medium");
+    }
+
     #[test]
-    #[ignore = "requires the live OpenAI Codex catalog"]
+    fn registry_matches_endpoint_publisher_and_qualified_ids() {
+        let data: Registry = serde_json::from_value(json!({
+            "publisher":{"models":{
+                "sample":{"canonical_model_id":"publisher/sample-v2", "reasoning_options":[{"type":"toggle"},{"type":"effort","values":["low","high","max"]}]},
+                "fixed":{"reasoning_options":[{"type":"toggle"}]}
+            }},
+            "proxy":{"api":"https://proxy.example/v1", "models":{
+                "sample":{"reasoning_options":[{"type":"effort","values":["high","max"]}]}
+            }}
+        })).unwrap();
+        let ids = [
+            "Sample",
+            "publisher/sample",
+            "publisher/sample-v2",
+            "fixed",
+            "sample-other",
+        ]
+        .map(String::from);
+        let matched = registry_models(&data, "https://proxy.example", &ids);
+        let catalog = build_with_reasoning(ids.clone(), &matched).unwrap();
+        let data_out: Value = serde_json::from_slice(&catalog.bytes).unwrap();
+        let models = &data_out["models"];
+        assert_eq!(models[0]["slug"], "Sample");
+        assert_eq!(models[0]["default_reasoning_level"], "high");
+        assert_eq!(
+            models[0]["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(models[1]["default_reasoning_level"], "low");
+        assert_eq!(
+            models[2]["supported_reasoning_levels"],
+            models[1]["supported_reasoning_levels"]
+        );
+        assert_eq!(models[3]["supported_reasoning_levels"], json!([]));
+        assert_defaults(&models[4]);
+        assert_eq!(
+            registry_models(&data, "https://other.example", &ids)[0]["default_reasoning_level"],
+            "low"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the live OpenAI Codex and models.dev catalogs"]
     fn live_public_catalog_matches_exact_ids() {
         let client = crate::network::blocking_builder(MODELS_TIMEOUT)
             .unwrap()
             .build()
             .unwrap();
         let catalog = build_from_public_catalog(
-            vec!["gpt-6.3-astra".into(), "gpt-6.3-astra-alias".into()],
+            vec![
+                "gpt-6.3-astra".into(),
+                "gpt-6.3-astra-alias".into(),
+                "deepseek-v4-pro".into(),
+            ],
             &client,
+            "https://example.invalid",
+            registry,
         )
         .unwrap();
         let data: Value = serde_json::from_slice(&catalog.bytes).unwrap();
@@ -240,7 +478,8 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(levels.iter().any(|level| level["effort"] == "max"));
-        assert_eq!(data["models"][1]["supported_reasoning_levels"], json!([]));
+        assert_defaults(&data["models"][1]);
+        assert_eq!(data["models"][2]["default_reasoning_level"], "low");
     }
 
     #[test]
@@ -259,7 +498,7 @@ mod tests {
             data["models"][0]["supported_reasoning_levels"],
             models[1]["supported_reasoning_levels"]
         );
-        assert_eq!(data["models"][1]["supported_reasoning_levels"], json!([]));
+        assert_defaults(&data["models"][1]);
     }
 
     #[test]
@@ -295,7 +534,7 @@ mod tests {
             assert_eq!(model["visibility"], "list");
             assert_eq!(model["supported_in_api"], true);
             assert!(model.get("context_window").is_none());
-            assert_eq!(model["supported_reasoning_levels"], json!([]));
+            assert_defaults(model);
         }
     }
 

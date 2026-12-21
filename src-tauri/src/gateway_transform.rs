@@ -610,11 +610,8 @@ fn responses_to_anthropic(body: &Value) -> Result<Value, Box<dyn Error>> {
     {
         return Err("当前 Anthropic 路由尚未实现结构化输出，请使用原生 Responses 供应商".into());
     }
-    if body
-        .pointer("/reasoning/effort")
-        .is_some_and(|value| value != "none")
-    {
-        return Err("当前 Anthropic 路由尚未实现思考参数映射，请使用原生 Responses 供应商".into());
+    if let Some(effort) = body.pointer("/reasoning/effort").filter(|v| *v != "none") {
+        result["output_config"] = json!({"effort": effort});
     }
     for field in ["temperature", "top_p"] {
         if let Some(value) = body.get(field) {
@@ -1261,6 +1258,19 @@ mod tests {
         assert_eq!(converted["output"][0]["type"], "function_call");
         assert_eq!(converted["output"][0]["call_id"], "call_1");
         assert_eq!(converted["usage"]["total_tokens"], 7);
+    }
+
+    #[test]
+    fn anthropic_maps_selected_effort() {
+        for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
+            let request = json!({"model":"fixture", "input":"test", "max_output_tokens":2048, "reasoning":{"effort":effort}});
+            let converted = responses_to_anthropic(&request).unwrap();
+            if effort == "none" {
+                assert!(converted.get("output_config").is_none());
+            } else {
+                assert_eq!(converted["output_config"]["effort"], effort);
+            }
+        }
     }
 
     #[test]

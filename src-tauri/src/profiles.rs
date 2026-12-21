@@ -1253,14 +1253,13 @@ mod tests {
             assert_eq!(catalog["models"][0][field], known[field]);
         }
         assert_eq!(
-            catalog["models"][1]["supported_reasoning_levels"],
-            serde_json::json!([])
+            catalog["models"][1]["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
         );
-        assert!(
-            catalog["models"][1]
-                .get("default_reasoning_level")
-                .is_none()
-        );
+        assert_eq!(catalog["models"][1]["default_reasoning_level"], "medium");
         assert_ne!(path, old_path);
         assert_eq!(fs::read(old_path).unwrap(), old_bytes);
         assert_eq!(
