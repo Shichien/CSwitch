@@ -1,4 +1,4 @@
-use crate::profiles::{ProfileStore, ProviderProfile, atomic_write_private};
+use crate::profiles::{ProfileStore, ProviderRecord, atomic_write_private};
 use crate::{gateway_transform, network, sse};
 use axum::{
     Router,
@@ -16,7 +16,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -526,9 +526,63 @@ fn stop_state(path: &Path, state: &GatewayState) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+struct ProviderRoute {
+    record: ProviderRecord,
+    auth: Vec<u8>,
+    output_limits: Option<gateway_transform::OutputLimits>,
+}
+
+struct Routes {
+    store: ProfileStore,
+    anthropic: Mutex<Option<Arc<ProviderRoute>>>,
+}
+
+impl Routes {
+    fn new(home: &Path) -> Self {
+        Self {
+            store: ProfileStore::new(home),
+            anthropic: Mutex::new(None),
+        }
+    }
+
+    fn provider(&self, id: &str) -> Result<Arc<ProviderRoute>, Box<dyn Error>> {
+        // Catalog refreshes update the record in place without changing its generation.
+        // Keep the index and credentials together for requests already in flight.
+        // Never hold the cache lock during disk access or catalog parsing.
+        let cached = self
+            .anthropic
+            .lock()
+            .map_err(|_| "路由快照锁已损坏")?
+            .clone();
+        if let Some(route) = cached
+            && route.record.id == id
+            && self.store.list_providers()?.contains(&route.record)
+        {
+            return Ok(route);
+        }
+        let profile = self.store.load_provider(id)?;
+        let anthropic = profile.record.protocol == "anthropic_messages";
+        let output_limits = profile
+            .catalog
+            .as_deref()
+            .filter(|_| anthropic)
+            .map(|catalog| crate::model_catalog::output_limits(catalog).map_err(|e| e.to_string()));
+        let route = Arc::new(ProviderRoute {
+            record: profile.record,
+            auth: profile.auth,
+            output_limits,
+        });
+        if anthropic {
+            *self.anthropic.lock().map_err(|_| "路由快照锁已损坏")? = Some(Arc::clone(&route));
+        }
+        Ok(route)
+    }
+}
+
 #[derive(Clone)]
 struct Runtime {
     target: Destination,
+    routes: Arc<Routes>,
     native_openai: bool,
     state: GatewayState,
     client: reqwest::Client,
@@ -538,7 +592,7 @@ struct Runtime {
 }
 #[derive(Clone)]
 enum Destination {
-    Provider(Arc<ProviderProfile>),
+    Provider(Arc<ProviderRoute>),
     Official(String),
 }
 impl Destination {
@@ -548,7 +602,7 @@ impl Destination {
             Self::Official(_) => "openai_responses",
         }
     }
-    fn provider(&self) -> Result<&ProviderProfile, String> {
+    fn provider(&self) -> Result<&ProviderRoute, String> {
         match self {
             Self::Provider(p) => Ok(p),
             Self::Official(_) => Err("官方路由没有第三方密钥".into()),
@@ -572,9 +626,9 @@ impl Destination {
     }
 }
 
-fn selected_destination(home: &Path) -> Result<(Destination, bool), Box<dyn Error>> {
-    let store = ProfileStore::new(home);
-    let route = store
+fn selected_destination(routes: &Routes) -> Result<(Destination, bool), Box<dyn Error>> {
+    let route = routes
+        .store
         .load_settings()?
         .official_route
         .ok_or("本地路由尚未提交或已经停用")?;
@@ -592,7 +646,7 @@ fn selected_destination(home: &Path) -> Result<(Destination, bool), Box<dyn Erro
         ))
     } else {
         Ok((
-            Destination::Provider(Arc::new(store.load_provider(&route.provider_id)?)),
+            Destination::Provider(routes.provider(&route.provider_id)?),
             route.native_openai,
         ))
     }
@@ -601,17 +655,31 @@ fn selected_destination(home: &Path) -> Result<(Destination, bool), Box<dyn Erro
 impl Runtime {
     async fn selected(&self) -> Result<Self, String> {
         let mut data = self.clone();
-        if data.resident {
-            let home = data.official_home.clone().ok_or("本地路由缺少凭据目录")?;
-            let (target, native_openai) = tokio::task::spawn_blocking(move || {
-                selected_destination(&home).map_err(|e| e.to_string())
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-            data.target = target;
-            data.native_openai = native_openai;
+        if !data.resident && data.target.protocol() != "anthropic_messages" {
+            return Ok(data);
         }
-        Ok(data)
+        tokio::task::spawn_blocking(move || {
+            if data.resident {
+                (data.target, data.native_openai) =
+                    selected_destination(&data.routes).map_err(|e| e.to_string())?;
+            } else {
+                // A fixed gateway can pick up a refreshed catalog, not a staged key or endpoint.
+                let pinned = data.target.provider()?;
+                let current = data
+                    .routes
+                    .provider(&pinned.record.id)
+                    .map_err(|e| e.to_string())?;
+                if current.record.protocol == pinned.record.protocol
+                    && current.record.inference_endpoint == pinned.record.inference_endpoint
+                    && current.auth == pinned.auth
+                {
+                    data.target = Destination::Provider(current);
+                }
+            }
+            Ok(data)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 }
 
@@ -624,10 +692,11 @@ fn run_server(
     owner_pid: u32,
 ) -> Result<(), Box<dyn Error>> {
     let provider_id = provider.to_string();
+    let routes = Arc::new(Routes::new(home));
     let target = if provider == "openai" && owner_pid != 0 {
         Destination::Official("https://chatgpt.com/backend-api/codex".into())
     } else {
-        Destination::Provider(Arc::new(ProfileStore::new(home).load_provider(provider)?))
+        Destination::Provider(routes.provider(provider)?)
     };
     if !official && target.provider()?.record.routing_mode != "local" {
         return Err("供应商没有启用本地路由".into());
@@ -656,6 +725,7 @@ fn run_server(
         let shutdown = Arc::new(Notify::new());
         let data = Runtime {
             target,
+            routes,
             native_openai: false,
             resident: owner_pid != 0,
             state: state.clone(),
@@ -1286,7 +1356,8 @@ async fn websocket_session(
 }
 
 async fn forward(data: Runtime, headers: HeaderMap, bytes: Bytes) -> Result<Response, String> {
-    let key = crate::config::api_key_from_auth(&data.target.provider()?.auth)
+    let provider = data.target.provider()?;
+    let key = crate::config::api_key_from_auth(&provider.auth)
         .map_err(|e| e.to_string())?
         .ok_or("供应商缺少 API Key")?;
     if !authorized(&data, &headers).await? {
@@ -1295,10 +1366,9 @@ async fn forward(data: Runtime, headers: HeaderMap, bytes: Bytes) -> Result<Resp
     let body: Value = serde_json::from_slice(&bytes).map_err(|_| "Responses 请求不是有效 JSON")?;
     let protocol = data.target.protocol().to_string();
     let converted =
-        gateway_transform::convert_request(&protocol, &body).map_err(|e| e.to_string())?;
-    let endpoint = data
-        .target
-        .provider()?
+        gateway_transform::convert_request(&protocol, &body, provider.output_limits.as_ref())
+            .map_err(|e| e.to_string())?;
+    let endpoint = provider
         .record
         .inference_endpoint
         .as_deref()
@@ -1666,6 +1736,128 @@ mod integration_tests {
     use tempfile::tempdir;
     use tiny_http::{Header, Response, Server};
 
+    fn start_gateway(home: &Path, id: &str) -> (GatewayState, thread::JoinHandle<()>) {
+        let root = home.to_owned();
+        let id = id.to_owned();
+        let handle = thread::spawn(move || run_process(&root, &id, 0).expect("run gateway"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(state) = read_state(&state_path(home))
+                && health_check(&state)
+            {
+                return (state, handle);
+            }
+            assert!(Instant::now() < deadline, "gateway start timed out");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn save_anthropic(store: &ProfileStore, name: &str, base: &str, limit: u64) -> ProviderRecord {
+        store
+            .save_provider_with_routing(
+                None,
+                name,
+                base,
+                br#"{"OPENAI_API_KEY":"fixture-key"}"#,
+                Some(
+                    &serde_json::to_vec(
+                        &json!({"models":[{"slug":"vendor/model","max_output_tokens":limit}]}),
+                    )
+                    .unwrap(),
+                ),
+                "anthropic_messages",
+                "local",
+                Some(&format!("{base}/v1/messages")),
+                b"",
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn anthropic_snapshot_reuses_the_index_without_sharing_limits_between_providers() {
+        let home = tempdir().unwrap();
+        let routes = Routes::new(home.path());
+        let first = save_anthropic(&routes.store, "first", "http://localhost", 8192);
+        let second = save_anthropic(&routes.store, "second", "http://localhost", 32768);
+        let a = routes.provider(&first.id).unwrap();
+        assert!(Arc::ptr_eq(&a, &routes.provider(&first.id).unwrap()));
+        let b = routes.provider(&second.id).unwrap();
+        for (route, expected) in [(a, 8192), (b, 32768)] {
+            let limits = route.output_limits.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(limits["vendor/model"], expected);
+        }
+    }
+
+    #[test]
+    fn local_gateway_forwards_anthropic_limits_and_picks_up_catalog_refreshes() {
+        let home = tempdir().unwrap();
+        let store = ProfileStore::new(home.path());
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", upstream.server_addr());
+        let provider = save_anthropic(&store, "Messages", &base, 8192);
+        let (state, gateway) = start_gateway(home.path(), &provider.id);
+        let received = thread::spawn(move || {
+            for (model, expected) in [
+                ("vendor/model", 8192),
+                ("vendor/model", 256),
+                ("unknown", 512),
+                ("vendor/model", 32768),
+            ] {
+                let mut request = upstream
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), "/v1/messages");
+                let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                assert_eq!(body["model"], model);
+                assert_eq!(body["max_tokens"], expected);
+                assert!(body.get("max_output_tokens").is_none());
+                request.respond(Response::from_string(
+                    r#"{"id":"msg_1","model":"vendor/model","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#,
+                )).unwrap();
+            }
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let post = |body: Value| {
+            client
+                .post(format!("{}/responses", local_base_url(state.port)))
+                .bearer_auth("fixture-key")
+                .json(&body)
+                .send()
+                .unwrap()
+        };
+        let missing = post(json!({"model":"model", "input":"hello"}));
+        assert!(!missing.status().is_success());
+        assert!(missing.text().unwrap().contains("max_output_tokens"));
+        let body = json!({"model":"vendor/model", "input":"hello"});
+        assert!(post(body.clone()).status().is_success());
+        assert!(
+            post(json!({"model":"vendor/model", "input":"hello", "max_output_tokens":256}))
+                .status()
+                .is_success()
+        );
+        assert!(
+            post(json!({"model":"unknown", "input":"hello", "max_output_tokens":512}))
+                .status()
+                .is_success()
+        );
+        let updated = store
+            .update_provider_catalog(
+                &provider.id,
+                br#"{"models":[{"slug":"vendor/model","max_output_tokens":32768}]}"#,
+            )
+            .unwrap();
+        assert_eq!(updated.generation, provider.generation);
+        assert!(post(body).status().is_success());
+        stop(home.path()).unwrap();
+        gateway.join().unwrap();
+        received.join().unwrap();
+    }
+
     #[test]
     fn local_gateway_converts_a_streaming_tool_call_end_to_end() {
         let directory = tempdir().expect("tempdir");
@@ -1690,6 +1882,7 @@ mod integration_tests {
             let body: Value = serde_json::from_str(&body).expect("parse upstream request");
             assert_eq!(body["messages"][0]["role"], "user");
             assert_eq!(body["tools"][0]["function"]["name"], "shell");
+            assert!(body.get("max_tokens").is_none());
             request
                 .respond(
                     Response::from_string(
@@ -1711,7 +1904,7 @@ mod integration_tests {
                 "Chat 上游",
                 &format!("http://{upstream_address}"),
                 &auth,
-                None,
+                Some(br#"{"models":[{"slug":"fixture-model","max_output_tokens":8192}]}"#),
                 "openai_chat",
                 "local",
                 Some(&endpoint),
@@ -1719,22 +1912,7 @@ mod integration_tests {
             )
             .expect("save provider");
 
-        let port = available_port().expect("gateway port");
-        let codex_home = directory.path().to_path_buf();
-        let provider_id = provider.id.clone();
-        let gateway_handle = thread::spawn(move || {
-            run_process(&codex_home, &provider_id, port).expect("run gateway")
-        });
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let state = loop {
-            if let Ok(state) = read_state(&state_path(directory.path()))
-                && health_check(&state)
-            {
-                break state;
-            }
-            assert!(Instant::now() < deadline, "gateway start timed out");
-            thread::sleep(Duration::from_millis(20));
-        };
+        let (state, gateway_handle) = start_gateway(directory.path(), &provider.id);
 
         let response = Client::new()
             .post(format!("http://127.0.0.1:{}/v1/responses", state.port))

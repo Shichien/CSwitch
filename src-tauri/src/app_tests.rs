@@ -636,6 +636,86 @@ fn failed_model_sync_does_not_create_a_provider_or_change_live_files() {
 }
 
 #[test]
+fn manual_protocol_reuses_paginated_models_on_save_and_remembers_root_on_refresh() {
+    use tiny_http::{Response, Server};
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.server_addr());
+    let task = std::thread::spawn(move || {
+        for (method, path, status, body) in [
+            ("POST", "/v1/messages", 403, "blocked"),
+            ("POST", "/messages", 403, "blocked"),
+            ("GET", "/v1/models", 200, "<html>homepage</html>"),
+            (
+                "GET",
+                "/models",
+                200,
+                r#"{"data":[{"id":"one","max_tokens":2048}],"has_more":true,"last_id":"one"}"#,
+            ),
+            (
+                "GET",
+                "/models?after_id=one",
+                200,
+                r#"{"data":[{"id":"two","max_tokens":4096}]}"#,
+            ),
+            (
+                "GET",
+                "/models",
+                200,
+                r#"{"data":[{"id":"three","max_tokens":32768}]}"#,
+            ),
+        ] {
+            let request = server
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.method().as_str(), method);
+            assert_eq!(request.url(), path);
+            assert!(
+                request
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("x-api-key") && h.value.as_str() == "fixture-key")
+            );
+            request
+                .respond(Response::from_string(body).with_status_code(status))
+                .unwrap();
+        }
+    });
+    let saved = save_provider_inner(
+        home,
+        None,
+        "fixture",
+        &url,
+        "fixture-key",
+        Some("anthropic_messages"),
+    )
+    .unwrap();
+    let store = ProfileStore::new(home);
+    let profile = store.load_provider(&saved.provider.id).unwrap();
+    assert_eq!(
+        profile.record.inference_endpoint,
+        Some(format!("{url}/messages"))
+    );
+    let first = profile.catalog.unwrap();
+    assert_eq!(catalog_ids(&first), ["one", "two"]);
+    assert_eq!(model_catalog::output_limits(&first).unwrap()["two"], 4096);
+    refresh_provider_models_inner(home, &saved.provider.id).unwrap();
+    let refreshed = store
+        .load_provider(&saved.provider.id)
+        .unwrap()
+        .catalog
+        .unwrap();
+    assert_eq!(catalog_ids(&refreshed), ["three"]);
+    assert_eq!(
+        model_catalog::output_limits(&refreshed).unwrap()["three"],
+        32768
+    );
+    task.join().unwrap();
+}
+
+#[test]
 fn chat_only_provider_waits_for_confirmation_without_changing_live_files() {
     use std::thread;
     use tiny_http::{Header, Response, Server, StatusCode};

@@ -21,12 +21,13 @@ export async function afterCommit(
   refresh: () => Promise<ProviderState>,
   title: string,
   report?: ProviderSyncReport,
+  warnings: string[] = [],
 ): Promise<Notice> {
   let state: ProviderState;
   try {
     state = await refresh();
   } catch (error) {
-    return completed(title, [`界面列表未能刷新，显示的状态可能已过时。请重新打开 CSwitch。\n${errorText(error)}`], report);
+    return completed(title, [...warnings, `界面列表未能刷新，显示的状态可能已过时。请重新打开 CSwitch。\n${errorText(error)}`], report);
   }
-  return completed(title, state.warnings, report);
+  return completed(title, [...warnings, ...state.warnings], report);
 }

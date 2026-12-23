@@ -2,35 +2,96 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Debug)]
 pub struct ModelCatalog {
     pub bytes: Vec<u8>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderModels {
+    pub base: String,
+    path: &'static str,
+    ids: Vec<String>,
+    limits: BTreeMap<String, u64>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct Catalog {
+    models_path: Option<String>,
+    models: Vec<Value>,
 }
 
 #[cfg(test)]
 pub fn fetch(api_url: &str, api_key: &str) -> Result<ModelCatalog, Box<dyn Error>> {
-    fetch_with_auth(api_url, api_key, false)
+    fetch_with_auth(api_url, api_key, false, None, None)
 }
 
 pub fn fetch_with_auth(
     api_url: &str,
     api_key: &str,
     anthropic_auth: bool,
+    prefetched: Option<ProviderModels>,
+    previous: Option<&[u8]>,
 ) -> Result<ModelCatalog, Box<dyn Error>> {
     let client = crate::network::blocking_builder(MODELS_TIMEOUT)?
         .user_agent(concat!("CSwitch/", env!("CARGO_PKG_VERSION")))
         .build()?;
-    let base = crate::config::api_base(api_url);
-    let endpoints = if base.ends_with("/v1") {
-        vec![format!("{base}/models")]
-    } else {
-        vec![format!("{base}/v1/models"), format!("{base}/models")]
+    let (saved, cache_error) = match previous.map(serde_json::from_slice::<Catalog>).transpose() {
+        Ok(saved) => (saved.unwrap_or_default(), None),
+        Err(error) => (Catalog::default(), Some(error)),
     };
-    for endpoint in endpoints {
+    let models = match prefetched {
+        Some(models) => models,
+        None => fetch_provider_models(
+            &client,
+            api_url,
+            api_key,
+            anthropic_auth,
+            saved.models_path.as_deref(),
+        )?,
+    };
+    let mut catalog = build_from_public_catalog(
+        models,
+        anthropic_auth,
+        saved.models,
+        || openai_models(&client),
+        || public_registry(&client),
+    )?;
+    if let Some(error) = cache_error {
+        catalog.warnings.push(format!(
+            "旧模型目录无法读取，已用供应商返回的列表重新生成。\n{error}"
+        ));
+    }
+    Ok(catalog)
+}
+
+fn model_paths(base: &str, preferred: Option<&str>) -> &'static [&'static str] {
+    if base.ends_with("/v1") {
+        &["/models"]
+    } else if preferred == Some("/models") {
+        &["/models", "/v1/models"]
+    } else {
+        &["/v1/models", "/models"]
+    }
+}
+
+pub(crate) fn fetch_provider_models(
+    client: &reqwest::blocking::Client,
+    api_url: &str,
+    api_key: &str,
+    anthropic_auth: bool,
+    preferred_path: Option<&str>,
+) -> Result<ProviderModels, Box<dyn Error>> {
+    let base = crate::config::api_base(api_url);
+    // The saved hint only orders these paths; it never supplies a host for the provider key.
+    let paths = model_paths(base, preferred_path);
+    for (i, &path) in paths.iter().enumerate() {
+        let endpoint = format!("{base}{path}");
+        let mut limits = BTreeMap::new();
         let mut after: Option<String> = None;
         let mut cursors = HashSet::new();
         let mut models = Vec::new();
@@ -48,7 +109,7 @@ pub fn fetch_with_auth(
                 request.bearer_auth(api_key).send()
             }
             .map_err(|error| format!("连接模型列表失败 {endpoint}：{}", error.without_url()))?;
-            if response.status().as_u16() == 404 && after.is_none() {
+            if matches!(response.status().as_u16(), 404 | 405 | 410) && after.is_none() {
                 break;
             }
             if !response.status().is_success() {
@@ -56,22 +117,53 @@ pub fn fetch_with_auth(
                     format!("模型列表请求失败 {endpoint}，返回 {}", response.status()).into(),
                 );
             }
-            let payload: Value = response.json().map_err(|_| "模型列表返回了非 JSON 内容")?;
-            let list = payload
+            // A web front end can return a 200 page for unknown paths. Never
+            // change endpoints once a paginated list has started.
+            let can_retry = after.is_none() && i + 1 < paths.len();
+            let bytes = response
+                .bytes()
+                .map_err(|error| format!("读取模型列表失败 {endpoint}：{}", error.without_url()))?;
+            let payload = match serde_json::from_slice::<Value>(&bytes) {
+                Ok(body) => body,
+                Err(_) if can_retry => break,
+                Err(_) => return Err(format!("模型列表返回了非 JSON 内容：{endpoint}").into()),
+            };
+            let Some(list) = payload
                 .get("data")
                 .or_else(|| payload.get("models"))
                 .and_then(Value::as_array)
-                .ok_or("模型列表缺少 data 或 models 数组")?;
+            else {
+                if can_retry {
+                    break;
+                }
+                return Err("模型列表缺少 data 或 models 数组".into());
+            };
             for model in list {
                 let id = model
                     .as_str()
                     .or_else(|| model.get("id").and_then(Value::as_str))
                     .or_else(|| model.get("slug").and_then(Value::as_str))
                     .ok_or("模型列表条目缺少模型编号")?;
+                let id = id.trim();
+                if anthropic_auth
+                    && let Some(limit) = ["max_tokens", "max_output_tokens"]
+                        .into_iter()
+                        .find_map(|key| model[key].as_u64().filter(|n| *n > 0))
+                {
+                    limits.insert(id.to_string(), limit);
+                }
                 models.push(id.to_string());
             }
             if payload["has_more"] != true {
-                return build_from_public_catalog(models, &client, base, public_registry);
+                return Ok(ProviderModels {
+                    base: endpoint
+                        .strip_suffix("/models")
+                        .expect("model path")
+                        .to_owned(),
+                    path,
+                    ids: models,
+                    limits,
+                });
             }
             let cursor = payload["last_id"]
                 .as_str()
@@ -97,8 +189,14 @@ struct Provider {
 #[derive(serde::Deserialize)]
 struct Model {
     canonical_model_id: Option<String>,
+    limit: Option<ModelLimit>,
     #[serde(default)]
     reasoning_options: Vec<ReasoningOption>,
+}
+
+#[derive(serde::Deserialize)]
+struct ModelLimit {
+    output: Option<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -126,14 +224,12 @@ fn registry(client: &reqwest::blocking::Client) -> Result<Arc<Registry>, Box<dyn
     {
         return Ok(data.clone());
     }
-    let data = Arc::new(
-        client
-            .get("https://models.dev/api.json")
-            .send()
-            .and_then(|response| response.error_for_status())
-            .and_then(|response| response.json::<Registry>())
-            .map_err(|e| format!("读取 models.dev 模型库失败：{e}"))?,
-    );
+    let bytes = client
+        .get("https://models.dev/api.json")
+        .send()?
+        .error_for_status()?
+        .bytes()?;
+    let data = Arc::new(serde_json::from_slice::<Registry>(&bytes)?);
     *cache = Some((Instant::now(), data.clone()));
     Ok(data)
 }
@@ -154,12 +250,13 @@ fn reasoning(slug: &str, efforts: &[&str]) -> Value {
     info
 }
 
+fn endpoint(url: &str) -> String {
+    url.trim_end_matches('/')
+        .trim_end_matches("/v1")
+        .to_ascii_lowercase()
+}
+
 fn registry_models(registry: &Registry, base: &str, ids: &[String]) -> Vec<Value> {
-    let endpoint = |url: &str| {
-        url.trim_end_matches('/')
-            .trim_end_matches("/v1")
-            .to_ascii_lowercase()
-    };
     let base = endpoint(base);
     let mut matches = BTreeMap::new();
     let wanted = ids
@@ -224,46 +321,132 @@ fn registry_models(registry: &Registry, base: &str, ids: &[String]) -> Vec<Value
         .collect()
 }
 
-fn build_from_public_catalog(
-    ids: Vec<String>,
-    client: &reqwest::blocking::Client,
-    base: &str,
-    load_registry: impl FnOnce(&reqwest::blocking::Client) -> Result<Arc<Registry>, Box<dyn Error>>,
-) -> Result<ModelCatalog, Box<dyn Error>> {
-    let mut known = Vec::new();
-    if ids.iter().any(|id| id.trim().starts_with("gpt-")) {
-        #[derive(serde::Deserialize)]
-        struct Catalog {
-            models: Vec<Value>,
-        }
-        // The provider key is attached only to the provider request, never to the client.
-        let url = "https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json";
-        let catalog = client
-            .get(url)
-            .timeout(Duration::from_secs(8))
-            .send()
-            .and_then(|response| response.error_for_status())
-            .and_then(|response| response.json::<Catalog>())
-            .map_err(|e| format!("读取 OpenAI 官方模型目录失败：{e}"))?;
-        known = catalog.models;
-    }
-    let missing = ids
+fn openai_models(client: &reqwest::blocking::Client) -> Result<Vec<Value>, Box<dyn Error>> {
+    let url =
+        "https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json";
+    Ok(client
+        .get(url)
+        .timeout(Duration::from_secs(8))
+        .send()?
+        .error_for_status()?
+        .json::<Catalog>()?
+        .models)
+}
+
+fn saved_limits(models: &[Value]) -> BTreeMap<String, u64> {
+    models
         .iter()
-        .filter(|id| {
-            !known
-                .iter()
-                .any(|m| m["slug"] == id.trim() && has_levels(m))
+        .filter_map(|model| {
+            let limit = model["max_output_tokens"].as_u64().filter(|n| *n > 0)?;
+            Some((model["slug"].as_str()?.to_owned(), limit))
         })
+        .collect()
+}
+
+pub(crate) fn output_limits(catalog: &[u8]) -> Result<BTreeMap<String, u64>, Box<dyn Error>> {
+    Ok(saved_limits(
+        &serde_json::from_slice::<Catalog>(catalog)?.models,
+    ))
+}
+
+// Only use the selected provider's bound or an exact model from its publisher.
+// Other resellers can impose different limits for the very same model ID.
+fn fill_output_limits(registry: &Registry, models: &mut ProviderModels) {
+    let base = endpoint(&models.base);
+    let providers = registry
+        .values()
+        .filter(|provider| {
+            provider
+                .api
+                .as_deref()
+                .is_some_and(|url| endpoint(url) == base)
+        })
+        .collect::<Vec<_>>();
+    let limit = |model: &Model| model.limit.as_ref()?.output.filter(|n| *n > 0);
+    for id in &models.ids {
+        if models.limits.contains_key(id) {
+            continue;
+        }
+        // Providers with several plans on one URL may advertise different ceilings.
+        let current = providers
+            .iter()
+            .filter_map(|provider| provider.models.get(id).and_then(limit))
+            .min();
+        let published = || {
+            let (owner, slug) = id.split_once('/').unwrap_or(("anthropic", id.as_str()));
+            registry.get(owner)?.models.get(slug).and_then(limit)
+        };
+        if let Some(bound) = current.or_else(published) {
+            models.limits.insert(id.clone(), bound);
+        }
+    }
+}
+
+fn build_from_public_catalog(
+    mut provider: ProviderModels,
+    anthropic: bool,
+    saved: Vec<Value>,
+    load_openai: impl FnOnce() -> Result<Vec<Value>, Box<dyn Error>>,
+    load_registry: impl FnOnce() -> Result<Arc<Registry>, Box<dyn Error>>,
+) -> Result<ModelCatalog, Box<dyn Error>> {
+    let mut warnings = Vec::new();
+    let mut known = Vec::new();
+    if provider.ids.iter().any(|id| id.starts_with("gpt-")) {
+        match load_openai() {
+            Ok(models) => known = models,
+            Err(error) => {
+                warnings.push(format!("模型列表已获取，OpenAI 官方目录未更新。\n{error}"));
+                known.extend(
+                    saved
+                        .iter()
+                        .filter(|m| m["slug"].as_str().is_some_and(|id| id.starts_with("gpt-")))
+                        .cloned(),
+                );
+            }
+        }
+    }
+    let missing = provider
+        .ids
+        .iter()
+        .filter(|id| !known.iter().any(|m| m["slug"] == **id && has_levels(m)))
         .cloned()
         .collect::<Vec<_>>();
-    if !missing.is_empty() {
-        known.extend(registry_models(
-            load_registry(client)?.as_ref(),
-            base,
-            &missing,
-        ));
+    if !missing.is_empty()
+        || (anthropic
+            && provider
+                .ids
+                .iter()
+                .any(|id| !provider.limits.contains_key(id)))
+    {
+        match load_registry() {
+            Ok(data) => {
+                known.extend(registry_models(&data, &provider.base, &missing));
+                if anthropic {
+                    fill_output_limits(&data, &mut provider);
+                }
+            }
+            Err(error) => {
+                warnings.push(format!("模型列表已获取，models.dev 未更新。已有模型沿用上次记录，未匹配的模型使用默认档位。\n{error}"));
+                if anthropic {
+                    for (id, limit) in saved_limits(&saved) {
+                        provider.limits.entry(id).or_insert(limit);
+                    }
+                }
+                known.extend(saved);
+            }
+        }
     }
-    build_with_reasoning(ids, &known)
+    // Only the upstream list controls membership, even when metadata is offline.
+    let mut models = model_entries(provider.ids, &known)?;
+    for model in &mut models {
+        if let Some(limit) = model["slug"].as_str().and_then(|s| provider.limits.get(s)) {
+            model["max_output_tokens"] = json!(limit);
+        }
+    }
+    Ok(ModelCatalog {
+        bytes: serde_json::to_vec_pretty(&json!({"models_path":provider.path,"models":models}))?,
+        warnings,
+    })
 }
 
 fn has_levels(model: &Value) -> bool {
@@ -287,6 +470,17 @@ pub fn build_with_reasoning<I>(
 where
     I: IntoIterator<Item = String>,
 {
+    let models = model_entries(model_ids, known_models)?;
+    Ok(ModelCatalog {
+        bytes: serde_json::to_vec_pretty(&json!({ "models": models }))?,
+        warnings: Vec::new(),
+    })
+}
+
+fn model_entries(
+    model_ids: impl IntoIterator<Item = String>,
+    known_models: &[Value],
+) -> Result<Vec<Value>, Box<dyn Error>> {
     let mut seen = HashSet::new();
     let model_ids = model_ids
         .into_iter()
@@ -334,9 +528,7 @@ where
             info
         })
         .collect::<Vec<_>>();
-    Ok(ModelCatalog {
-        bytes: serde_json::to_vec_pretty(&json!({ "models": models }))?,
-    })
+    Ok(models)
 }
 
 // Codex persists `none` when the old picker had no choices. Only replace it
@@ -358,16 +550,6 @@ pub(crate) fn default_for_unsupported_none(
     };
     let supports = |effort: &str| levels.iter().any(|level| level["effort"] == effort);
     Ok((!supports("none") && supports(default)).then(|| default.to_owned()))
-}
-
-#[cfg(test)]
-fn models_endpoint(api_url: &str) -> String {
-    let base = crate::config::api_base(api_url);
-    if base.ends_with("/v1") {
-        format!("{base}/models")
-    } else {
-        format!("{base}/v1/models")
-    }
 }
 
 // Generic model IDs do not establish input capabilities. Leave input_modalities
@@ -397,6 +579,15 @@ mod tests {
     use super::*;
     use std::thread;
     use tiny_http::{Header, Response, Server};
+
+    fn fixture_models(ids: &[&str]) -> ProviderModels {
+        ProviderModels {
+            base: "https://example.invalid/v1".into(),
+            path: "/v1/models",
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+            limits: BTreeMap::new(),
+        }
+    }
 
     fn assert_defaults(model: &Value) {
         let levels = model["supported_reasoning_levels"].as_array().unwrap();
@@ -463,23 +654,105 @@ mod tests {
             .build()
             .unwrap();
         let catalog = build_from_public_catalog(
-            vec![
-                "gpt-6.3-astra".into(),
-                "gpt-6.3-astra-alias".into(),
-                "deepseek-v4-pro".into(),
-            ],
-            &client,
-            "https://example.invalid",
-            registry,
+            fixture_models(&[
+                "gpt-6.3-astra",
+                "gpt-6.3-astra-alias",
+                "deepseek-v4-pro",
+                "claude-haiku-4-5-20251001",
+            ]),
+            true,
+            Vec::new(),
+            || openai_models(&client),
+            || registry(&client),
         )
         .unwrap();
         let data: Value = serde_json::from_slice(&catalog.bytes).unwrap();
+        assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+        assert!(
+            data["models"][3]["max_output_tokens"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+        );
         let levels = data["models"][0]["supported_reasoning_levels"]
             .as_array()
             .unwrap();
         assert!(levels.iter().any(|level| level["effort"] == "max"));
         assert_defaults(&data["models"][1]);
         assert_eq!(data["models"][2]["default_reasoning_level"], "low");
+    }
+
+    #[test]
+    fn registry_failure_keeps_metadata_without_restoring_removed_models() {
+        let mut provider = fixture_models(&["known", "fresh", "known", "updated"]);
+        provider.limits.insert("updated".into(), 12000);
+        let catalog = build_from_public_catalog(provider, true, vec![
+            json!({"slug":"removed", "max_output_tokens":999}),
+            json!({"slug":"known", "max_output_tokens":8192, "default_reasoning_level":"high", "supported_reasoning_levels":[{"effort":"high"}]}),
+            json!({"slug":"updated", "max_output_tokens":4096}),
+        ], || panic!("no GPT ids"), || Err("fixture offline".into())).unwrap();
+        assert_eq!(catalog.warnings.len(), 1);
+        assert!(catalog.warnings[0].contains("fixture offline"));
+        let saved: Catalog = serde_json::from_slice(&catalog.bytes).unwrap();
+        assert_eq!(saved.models.len(), 3);
+        assert_eq!(saved.models[0]["default_reasoning_level"], "high");
+        assert_eq!(saved.models[1]["slug"], "fresh");
+        assert_defaults(&saved.models[1]);
+        assert_eq!(
+            output_limits(&catalog.bytes).unwrap(),
+            BTreeMap::from([("known".into(), 8192), ("updated".into(), 12000)])
+        );
+    }
+
+    #[test]
+    fn first_sync_works_with_both_public_catalogs_offline() {
+        let catalog = build_from_public_catalog(
+            fixture_models(&["gpt-custom", "private"]),
+            false,
+            vec![],
+            || Err("offline".into()),
+            || Err("offline".into()),
+        )
+        .unwrap();
+        assert_eq!(catalog.warnings.len(), 2);
+        let saved: Catalog = serde_json::from_slice(&catalog.bytes).unwrap();
+        assert_eq!(saved.models.len(), 2);
+        for model in &saved.models {
+            assert_defaults(model);
+        }
+    }
+
+    #[test]
+    fn published_limits_do_not_cross_resellers_or_leak_into_codex_catalog() {
+        let data: Registry = serde_json::from_value(json!({
+            "other":{"api":"https://other.example","models":{"unlisted":{"limit":{"output":42}}}},
+            "plan":{"api":"https://example.invalid/v1","models":{"sample":{"limit":{"output":65536}}}},
+            "anthropic":{"models":{"sample":{"limit":{"output":64000}},"explicit":{"limit":{"output":64000}}}},
+            "current":{"api":"https://example.invalid","models":{"sample":{"limit":{"output":32768}},"explicit":{"limit":{"output":1024}}}}
+        })).unwrap();
+        let mut provider = fixture_models(&["sample", "explicit", "anthropic/sample", "unlisted"]);
+        provider.limits.insert("explicit".into(), 2048);
+        let ids = provider.ids.clone();
+        let catalog = build_from_public_catalog(
+            provider,
+            true,
+            vec![],
+            || unreachable!(),
+            || Ok(Arc::new(data)),
+        )
+        .unwrap();
+        assert_eq!(
+            output_limits(&catalog.bytes).unwrap(),
+            BTreeMap::from([
+                ("sample".into(), 32768),
+                ("explicit".into(), 2048),
+                ("anthropic/sample".into(), 64000)
+            ])
+        );
+        let saved: Catalog = serde_json::from_slice(&catalog.bytes).unwrap();
+        let codex = build_with_reasoning(ids, &saved.models).unwrap();
+        let visible: Value = serde_json::from_slice(&codex.bytes).unwrap();
+        assert!(visible.get("models_path").is_none());
+        assert!(output_limits(&codex.bytes).unwrap().is_empty());
     }
 
     #[test]
@@ -504,12 +777,17 @@ mod tests {
     #[test]
     fn root_and_v1_urls_resolve_without_duplicate_segments() {
         assert_eq!(
-            models_endpoint("https://api.example.com"),
-            "https://api.example.com/v1/models"
+            model_paths("https://api.example.com", None),
+            ["/v1/models", "/models"]
+        );
+        assert_eq!(model_paths("https://api.example.com/v1", None), ["/models"]);
+        assert_eq!(
+            model_paths("https://api.example.com", Some("/models")),
+            ["/models", "/v1/models"]
         );
         assert_eq!(
-            models_endpoint("https://api.example.com/v1"),
-            "https://api.example.com/v1/models"
+            model_paths("https://api.example.com", Some("https://other.invalid")),
+            ["/v1/models", "/models"]
         );
     }
 
@@ -606,7 +884,7 @@ mod pagination_regression_tests {
                 ))
                 .unwrap();
         });
-        let catalog = fetch_with_auth(&url, "fixture", false).unwrap();
+        let catalog = fetch(&url, "fixture").unwrap();
         let data: Value = serde_json::from_slice(&catalog.bytes).unwrap();
         assert_eq!(data["models"].as_array().unwrap().len(), 2);
         task.join().unwrap();

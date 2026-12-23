@@ -91,6 +91,7 @@ export interface SavedProvider {
   provider: ProviderSummary;
   routingRequired: boolean;
   routingMessage: string | null;
+  warnings: string[];
 }
 
 export interface ProviderSyncReport {

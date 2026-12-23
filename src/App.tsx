@@ -235,8 +235,8 @@ function App() {
     return next;
   }, []);
 
-  const finish = useCallback(async (title: string, report?: ProviderSyncReport) => {
-    setNotice(await afterCommit(refresh, title, report));
+  const finish = useCallback(async (title: string, report?: ProviderSyncReport, warnings?: string[]) => {
+    setNotice(await afterCommit(refresh, title, report, warnings));
   }, [refresh]);
 
   const queryOfficialUsage = useCallback(async (accountId: string) => {
@@ -487,15 +487,15 @@ function App() {
       setProviderUsageEpoch((value) => value + 1);
       if (result.routingRequired) {
         setRoutingProvider(result.provider);
-        await finish(`已保存 ${result.provider.name}`);
+        await finish(`已保存 ${result.provider.name}`, undefined, result.warnings);
         return;
       }
       if (wasActive) {
         const report = await cswitchApi.activateProvider(result.provider.id);
-        await finish(`已保存并重新应用 ${result.provider.name}`, report);
+        await finish(`已保存并重新应用 ${result.provider.name}`, report, result.warnings);
         return;
       }
-      await finish(`已保存 ${result.provider.name}`);
+      await finish(`已保存 ${result.provider.name}`, undefined, result.warnings);
     } catch (error) {
       showError(saved ? `已保存 ${draft.name}，但重新应用失败` : `未能保存 ${draft.name}`, error);
     } finally {

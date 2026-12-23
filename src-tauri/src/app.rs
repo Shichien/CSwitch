@@ -114,6 +114,7 @@ pub(crate) struct SavedProvider {
     provider: ProviderSummary,
     routing_required: bool,
     routing_message: Option<String>,
+    warnings: Vec<String>,
 }
 
 pub(crate) fn list_provider_state(codex_home: &Path) -> Result<ProviderState, Box<dyn Error>> {
@@ -325,7 +326,17 @@ pub(crate) fn save_provider_inner(
         Some(protocol) => upstream::detect_protocol(&api_url, &key, protocol)?,
         None => upstream::detect(&api_url, &key)?,
     };
-    let catalog = model_catalog::fetch_with_auth(&api_url, &key, detection.anthropic_auth)?;
+    let previous = existing
+        .as_ref()
+        .filter(|p| p.record.api_url == api_url && p.record.protocol == detection.protocol)
+        .and_then(|p| p.catalog.as_deref());
+    let catalog = model_catalog::fetch_with_auth(
+        &api_url,
+        &key,
+        detection.anthropic_auth,
+        detection.models,
+        previous,
+    )?;
     let source = existing
         .as_ref()
         .map(|profile| profile.config.clone())
@@ -370,6 +381,7 @@ pub(crate) fn save_provider_inner(
         ),
         routing_required,
         routing_message: routing_required.then_some(detection.message),
+        warnings: catalog.warnings,
     })
 }
 
@@ -441,6 +453,7 @@ where
         },
         routing_required: false,
         routing_message: None,
+        warnings: catalog.warnings,
     })
 }
 
@@ -932,20 +945,29 @@ where
     Ok(live)
 }
 
+fn fetch_saved_catalog(
+    provider: &profiles::ProviderProfile,
+    key: &str,
+) -> Result<model_catalog::ModelCatalog, Box<dyn Error>> {
+    model_catalog::fetch_with_auth(
+        &provider.record.api_url,
+        key,
+        provider.record.protocol == "anthropic_messages",
+        None,
+        provider.catalog.as_deref(),
+    )
+}
+
 fn refresh_switch_catalog(
     profiles: &ProfileStore,
     id: &str,
 ) -> Result<Vec<String>, Box<dyn Error>> {
     let target = profiles.load_provider(id)?;
     let key = api_key_from_auth(&target.auth)?.ok_or("供应商缺少 API Key")?;
-    match model_catalog::fetch_with_auth(
-        &target.record.api_url,
-        &key,
-        target.record.protocol == "anthropic_messages",
-    ) {
+    match fetch_saved_catalog(&target, &key) {
         Ok(catalog) => {
             profiles.update_provider_catalog(id, &catalog.bytes)?;
-            Ok(Vec::new())
+            Ok(catalog.warnings)
         }
         Err(error) => {
             let status = if target.record.model_count == 0 {
@@ -967,13 +989,10 @@ pub(crate) fn refresh_provider_models_inner(
     let profiles = ProfileStore::new(codex_home);
     let provider = profiles.load_provider(id)?;
     let key = api_key_from_auth(&provider.auth)?.ok_or("供应商缺少 API Key")?;
-    let catalog = model_catalog::fetch_with_auth(
-        &provider.record.api_url,
-        &key,
-        provider.record.protocol == "anthropic_messages",
-    )?;
+    let catalog = fetch_saved_catalog(&provider, &key)?;
     profiles.update_provider_catalog(id, &catalog.bytes)?;
     let mut state = list_provider_state(codex_home)?;
+    state.warnings.extend(catalog.warnings);
     if state.active_provider_id.as_deref() == Some(id)
         && let Err(error) = apply_refreshed_catalog(codex_home, &profiles, id)
     {
@@ -1070,7 +1089,7 @@ where
         "读取供应商",
         &format!("正在加载 {} 的配置和密钥。", target.record.name),
     );
-    let mut catalog_warnings = Vec::new();
+    let catalog_warnings;
     if target.catalog.is_none() || target.record.inference_endpoint.is_none() {
         progress.stage(
             2,
@@ -1080,8 +1099,14 @@ where
         );
         let key = api_key_from_auth(&target.auth)?.ok_or("供应商缺少 API Key")?;
         let detection = upstream::detect(&target.record.api_url, &key)?;
-        let catalog =
-            model_catalog::fetch_with_auth(&target.record.api_url, &key, detection.anthropic_auth)?;
+        let catalog = model_catalog::fetch_with_auth(
+            &target.record.api_url,
+            &key,
+            detection.anthropic_auth,
+            detection.models,
+            target.catalog.as_deref(),
+        )?;
+        catalog_warnings = catalog.warnings;
         let source = std::str::from_utf8(&target.config)?;
         let auth = build_custom_auth(&key)?;
         let direct_base_url =

@@ -53,9 +53,13 @@ pub(crate) struct ConvertedRequest {
     pub(crate) context: ConversionContext,
 }
 
+// Defer catalog errors until a request actually needs a saved limit.
+pub(crate) type OutputLimits = Result<BTreeMap<String, u64>, String>;
+
 pub(crate) fn convert_request(
     protocol: &str,
     body: &Value,
+    output_limits: Option<&OutputLimits>,
 ) -> Result<ConvertedRequest, Box<dyn Error>> {
     validate_convertible_input(body)?;
     let mut body = body.clone();
@@ -63,7 +67,7 @@ pub(crate) fn convert_request(
     let context = conversion_context(&body);
     let converted = match protocol {
         "openai_chat" => responses_to_chat(&body),
-        "anthropic_messages" => responses_to_anthropic(&body),
+        "anthropic_messages" => responses_to_anthropic(&body, output_limits),
         _ => Err(format!("本地路由不支持的协议：{protocol}").into()),
     }?;
     Ok(ConvertedRequest {
@@ -521,7 +525,34 @@ fn chat_tool_to_response(
     }))
 }
 
-fn responses_to_anthropic(body: &Value) -> Result<Value, Box<dyn Error>> {
+fn anthropic_max_tokens(
+    body: &Value,
+    output_limits: Option<&OutputLimits>,
+) -> Result<u64, Box<dyn Error>> {
+    if let Some(value) = body.get("max_output_tokens").filter(|v| !v.is_null()) {
+        return value
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| "max_output_tokens 必须是正整数".into());
+    }
+    let slug = body["model"]
+        .as_str()
+        .filter(|slug| !slug.is_empty())
+        .ok_or("缺少 model，无法从供应商目录确定 max_output_tokens")?;
+    let limits = output_limits
+        .map(Result::as_ref)
+        .transpose()
+        .map_err(|e| format!("无法从供应商目录读取 {slug} 的 max_output_tokens：{e}"))?;
+    limits.and_then(|limits| limits.get(slug)).copied().ok_or_else(|| {
+        format!("Anthropic Messages 需要 max_tokens，当前供应商目录中没有 {slug} 的输出上限。请刷新模型列表或在请求中提供 max_output_tokens").into()
+    })
+}
+
+fn responses_to_anthropic(
+    body: &Value,
+    output_limits: Option<&OutputLimits>,
+) -> Result<Value, Box<dyn Error>> {
+    let max_tokens = anthropic_max_tokens(body, output_limits)?;
     let mut messages = Vec::new();
     let mut system_parts = Vec::new();
     let mut assistant_blocks = Vec::new();
@@ -595,7 +626,7 @@ fn responses_to_anthropic(body: &Value) -> Result<Value, Box<dyn Error>> {
     let mut result = json!({
         "model": body.get("model").cloned().unwrap_or(Value::Null),
         "messages": merged,
-        "max_tokens": body.get("max_output_tokens").filter(|value| value.as_u64().is_some_and(|n| n > 0)).cloned().ok_or("Anthropic Messages 必须提供 max_output_tokens；CSwitch 不猜测模型输出上限")?,
+        "max_tokens": max_tokens,
         "stream": body.get("stream").and_then(Value::as_bool).unwrap_or(false)
     });
     if let Some(instructions) = body.get("instructions") {
@@ -1261,10 +1292,47 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_limit_requires_an_exact_slug_or_a_valid_explicit_limit() {
+        let limits = Ok(BTreeMap::from([("vendor/model".into(), 16384)]));
+        let mut request = json!({"model":"vendor/model", "input":"hello", "stream":true});
+        let convert = |body: &Value| responses_to_anthropic(body, Some(&limits));
+        assert_eq!(convert(&request).unwrap()["max_tokens"], 16384);
+        request["max_output_tokens"] = Value::Null;
+        assert_eq!(convert(&request).unwrap()["max_tokens"], 16384);
+        for value in [json!(0), json!(-1), json!(1.5), json!("1024"), json!(true)] {
+            request["max_output_tokens"] = value;
+            assert!(
+                convert(&request)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("正整数")
+            );
+        }
+        request.as_object_mut().unwrap().remove("max_output_tokens");
+        for slug in ["model", "other/model", "Vendor/model", "vendor/model "] {
+            request["model"] = json!(slug);
+            let error = convert(&request).unwrap_err().to_string();
+            assert!(error.contains(slug) && error.contains("max_output_tokens"));
+        }
+        assert!(responses_to_anthropic(&request, None).is_err());
+    }
+
+    #[test]
+    fn anthropic_explicit_limit_bypasses_even_a_malformed_catalog() {
+        let broken = Err("无法解析模型目录".into());
+        let mut request = json!({"model":"vendor/model", "input":"hello"});
+        let error = responses_to_anthropic(&request, Some(&broken)).unwrap_err();
+        assert!(error.to_string().contains("无法解析模型目录"));
+        request["max_output_tokens"] = json!(512);
+        let converted = responses_to_anthropic(&request, Some(&broken)).unwrap();
+        assert_eq!(converted["max_tokens"], 512);
+    }
+
+    #[test]
     fn anthropic_maps_selected_effort() {
         for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
             let request = json!({"model":"fixture", "input":"test", "max_output_tokens":2048, "reasoning":{"effort":effort}});
-            let converted = responses_to_anthropic(&request).unwrap();
+            let converted = responses_to_anthropic(&request, None).unwrap();
             if effort == "none" {
                 assert!(converted.get("output_config").is_none());
             } else {
@@ -1275,7 +1343,7 @@ mod tests {
 
     #[test]
     fn anthropic_request_maps_tool_use_and_tool_result() {
-        let converted = responses_to_anthropic(&json!({"max_output_tokens": 2048, "model": "fixture-model", "input": [{"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{\"command\":\"pwd\"}"}, {"type": "function_call_output", "call_id": "call_1", "output": "done"}], "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}]})).unwrap();
+        let converted = responses_to_anthropic(&json!({"max_output_tokens": 2048, "model": "fixture-model", "input": [{"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{\"command\":\"pwd\"}"}, {"type": "function_call_output", "call_id": "call_1", "output": "done"}], "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}]}), None).unwrap();
         assert_eq!(converted["messages"][0]["content"][0]["type"], "tool_use");
         assert_eq!(
             converted["messages"][1]["content"][0]["type"],
@@ -1291,7 +1359,7 @@ mod tests {
             "tools": [{"type": "custom", "name": "apply_patch", "description": "Apply a patch"}],
             "input": [{"type": "custom_tool_call", "call_id": "call_old", "name": "apply_patch", "input": "*** Begin Patch"}]
         });
-        let converted = convert_request("openai_chat", &request).unwrap();
+        let converted = convert_request("openai_chat", &request, None).unwrap();
         assert_eq!(
             converted.body["tools"][0]["function"]["name"],
             "apply_patch"
@@ -1325,7 +1393,7 @@ mod tests {
         });
         let mut request = request;
         request["max_output_tokens"] = json!(2048);
-        let converted = convert_request("anthropic_messages", &request).unwrap();
+        let converted = convert_request("anthropic_messages", &request, None).unwrap();
         assert_eq!(converted.body["tools"][0]["name"], "apply_patch");
         assert_eq!(
             converted.body["tools"][0]["input_schema"]["required"][0],
@@ -1487,14 +1555,15 @@ mod regression_tests {
         assert!(
             convert_request(
                 "openai_chat",
-                &json!({"input":"hello", "tools":[{"type":"web_search"}]})
+                &json!({"input":"hello", "tools":[{"type":"web_search"}]}),
+                None,
             )
             .is_err()
         );
     }
     #[test]
     fn regression_json_schema_is_nested_for_chat() {
-        let req=convert_request("openai_chat", &json!({"input":"hello", "text":{"format":{"type":"json_schema", "name":"result", "strict":true, "schema":{"type":"object"}}}})).unwrap();
+        let req=convert_request("openai_chat", &json!({"input":"hello", "text":{"format":{"type":"json_schema", "name":"result", "strict":true, "schema":{"type":"object"}}}}), None).unwrap();
         assert_eq!(req.body["response_format"]["json_schema"]["name"], "result");
     }
 }
