@@ -305,7 +305,7 @@ fn refreshing_active_models_repoints_only_the_managed_catalog() {
     let source = format!("model='new'\nmodel_reasoning_effort='none'\n{source}");
     let live = config::with_model_catalog(&source, path.as_deref()).unwrap();
     fs::write(home.join("models_cache.json"), r#"{"models":[{
-        "slug":"new", "default_reasoning_level":"high",
+        "slug":"new", "default_reasoning_level":"high", "input_modalities":["text","image","audio"],
         "supported_reasoning_levels":[{"effort":"low","description":"Low"},{"effort":"high","description":"High"}]
     }]}"#).unwrap();
     fs::write(home.join("config.toml"), &live).unwrap();
@@ -324,6 +324,12 @@ fn refreshing_active_models_repoints_only_the_managed_catalog() {
     assert_eq!(state.active_provider_id.as_ref(), Some(&provider.id));
     let updated = fs::read_to_string(home.join("config.toml")).unwrap();
     let expected = profiles.codex_catalog_path(&provider.id).unwrap();
+    let catalog: Value =
+        serde_json::from_slice(&fs::read(expected.as_ref().unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        catalog["models"][0]["input_modalities"],
+        json!(["text", "image", "audio"])
+    );
     assert_ne!(path, expected);
     assert_eq!(
         parse_config(&updated).unwrap()["model_reasoning_effort"].as_str(),

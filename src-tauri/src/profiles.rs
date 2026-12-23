@@ -419,38 +419,21 @@ impl ProfileStore {
         let Some(catalog) = profile.catalog else {
             return Ok(None);
         };
-        let payload: serde_json::Value = serde_json::from_slice(&catalog)?;
-        let saved = payload["models"].as_array().ok_or("模型目录缺少 models")?;
-        let ids = saved
-            .iter()
-            .map(|m| {
-                m["slug"]
-                    .as_str()
-                    .map(str::to_string)
-                    .ok_or("模型目录缺少 slug")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let home = self.root.parent().ok_or("供应商目录缺少父目录")?;
-        let cache = read_optional(&home.join("models_cache.json"))?
-            .map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes))
-            .transpose()?;
-        let mut known_models = match &cache {
-            Some(cache) => cache["models"]
-                .as_array()
-                .ok_or("Codex 模型缓存缺少 models 数组")?
-                .clone(),
-            None => Vec::new(),
-        };
-        known_models.extend(saved.iter().cloned());
-        let catalog = crate::model_catalog::build_with_reasoning(ids, &known_models)?;
-        let digest = format!("{:x}", Sha256::digest(&catalog.bytes));
+        let cache = read_optional(&home.join("models_cache.json"))?;
+        let catalog = crate::model_catalog::codex_catalog(
+            &catalog,
+            cache.as_deref(),
+            &profile.record.protocol,
+        )?;
+        let digest = format!("{:x}", Sha256::digest(&catalog));
         let path = self
             .record_dir(&profile.record)?
             .join(format!("models-{digest}.json"));
         if !path.exists() {
-            atomic_write_private(&path, &catalog.bytes)?;
+            atomic_write_private(&path, &catalog)?;
         }
-        verify_file(&path, &catalog.bytes)?;
+        verify_file(&path, &catalog)?;
         Ok(Some(path))
     }
 

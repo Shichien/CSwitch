@@ -17,6 +17,7 @@ pub(crate) struct ProviderModels {
     path: &'static str,
     ids: Vec<String>,
     limits: BTreeMap<String, u64>,
+    inputs: BTreeMap<String, Value>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -92,6 +93,7 @@ pub(crate) fn fetch_provider_models(
     for (i, &path) in paths.iter().enumerate() {
         let endpoint = format!("{base}{path}");
         let mut limits = BTreeMap::new();
+        let mut inputs = BTreeMap::new();
         let mut after: Option<String> = None;
         let mut cursors = HashSet::new();
         let mut models = Vec::new();
@@ -152,6 +154,9 @@ pub(crate) fn fetch_provider_models(
                 {
                     limits.insert(id.to_string(), limit);
                 }
+                if let Some(modes) = input_modalities(&model["input_modalities"]) {
+                    inputs.insert(id.to_owned(), json!(modes));
+                }
                 models.push(id.to_string());
             }
             if payload["has_more"] != true {
@@ -163,6 +168,7 @@ pub(crate) fn fetch_provider_models(
                     path,
                     ids: models,
                     limits,
+                    inputs,
                 });
             }
             let cursor = payload["last_id"]
@@ -382,6 +388,18 @@ fn fill_output_limits(registry: &Registry, models: &mut ProviderModels) {
     }
 }
 
+// Only emit tags that Codex accepts in its model catalog. Unknown tags (e.g.
+// video) must not invalidate the entire catalog or become an empty restriction.
+fn input_modalities(value: &Value) -> Option<Vec<&str>> {
+    let mut modes = Vec::new();
+    for mode in value.as_array()?.iter().filter_map(Value::as_str) {
+        if matches!(mode, "text" | "image" | "audio") && !modes.contains(&mode) {
+            modes.push(mode);
+        }
+    }
+    (!modes.is_empty()).then_some(modes)
+}
+
 fn build_from_public_catalog(
     mut provider: ProviderModels,
     anthropic: bool,
@@ -391,9 +409,13 @@ fn build_from_public_catalog(
 ) -> Result<ModelCatalog, Box<dyn Error>> {
     let mut warnings = Vec::new();
     let mut known = Vec::new();
+    let mut published = BTreeMap::new();
     if provider.ids.iter().any(|id| id.starts_with("gpt-")) {
-        match load_openai() {
-            Ok(models) => known = models,
+        let field = match load_openai() {
+            Ok(models) => {
+                known = models;
+                "input_modalities"
+            }
             Err(error) => {
                 warnings.push(format!("模型列表已获取，OpenAI 官方目录未更新。\n{error}"));
                 known.extend(
@@ -402,6 +424,14 @@ fn build_from_public_catalog(
                         .filter(|m| m["slug"].as_str().is_some_and(|id| id.starts_with("gpt-")))
                         .cloned(),
                 );
+                "published_input_modalities"
+            }
+        };
+        for model in &known {
+            if let Some(id) = model["slug"].as_str()
+                && let Some(modes) = input_modalities(&model[field])
+            {
+                published.insert(id.to_owned(), json!(modes));
             }
         }
     }
@@ -439,7 +469,16 @@ fn build_from_public_catalog(
     // Only the upstream list controls membership, even when metadata is offline.
     let mut models = model_entries(provider.ids, &known)?;
     for model in &mut models {
-        if let Some(limit) = model["slug"].as_str().and_then(|s| provider.limits.get(s)) {
+        let id = model["slug"].as_str().expect("model_info sets slug");
+        let limit = provider.limits.get(id);
+        // Keep provenance in the private snapshot. Older CSwitch versions wrote
+        // a synthetic input_modalities: [text] which is not a provider declaration.
+        if let Some(modes) = provider.inputs.remove(id) {
+            model["provider_input_modalities"] = modes;
+        } else if let Some(modes) = published.remove(id) {
+            model["published_input_modalities"] = modes;
+        }
+        if let Some(limit) = limit {
             model["max_output_tokens"] = json!(limit);
         }
     }
@@ -463,6 +502,52 @@ where
     build_with_reasoning(model_ids, &[])
 }
 
+pub(crate) fn codex_catalog(
+    saved: &[u8],
+    cache: Option<&[u8]>,
+    protocol: &str,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let saved = serde_json::from_slice::<Catalog>(saved)?.models;
+    let cache = cache
+        .map(serde_json::from_slice::<Catalog>)
+        .transpose()?
+        .unwrap_or_default()
+        .models;
+    // Input capabilities and reasoning levels can come from different sources.
+    let mut inputs = BTreeMap::new();
+    for model in &cache {
+        if let Some(id) = model["slug"].as_str()
+            && let Some(modes) = input_modalities(&model["input_modalities"])
+        {
+            inputs.insert(id, modes);
+        }
+    }
+    let mut ids = Vec::new();
+    for model in &saved {
+        let id = model["slug"].as_str().ok_or("模型目录缺少 slug")?;
+        ids.push(id.to_owned());
+        if let Some(modes) = input_modalities(&model["provider_input_modalities"]) {
+            inputs.insert(id, modes);
+        } else if let Some(modes) = input_modalities(&model["published_input_modalities"]) {
+            inputs.entry(id).or_insert(modes);
+        }
+    }
+    let mut models = model_entries(ids, cache.iter().chain(&saved))?;
+    for model in &mut models {
+        if let Some(mut modes) = model["slug"].as_str().and_then(|id| inputs.remove(id)) {
+            // Local Chat and Anthropic protocol conversion accepts only text and images.
+            if protocol != "openai_responses" {
+                modes.retain(|&tag| tag != "audio");
+            }
+            if !modes.is_empty() {
+                model["input_modalities"] = json!(modes);
+            }
+        }
+    }
+    Ok(serde_json::to_vec_pretty(&json!({"models": models}))?)
+}
+
+#[cfg(test)]
 pub fn build_with_reasoning<I>(
     model_ids: I,
     known_models: &[Value],
@@ -477,9 +562,9 @@ where
     })
 }
 
-fn model_entries(
+fn model_entries<'a>(
     model_ids: impl IntoIterator<Item = String>,
-    known_models: &[Value],
+    known_models: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Vec<Value>, Box<dyn Error>> {
     let mut seen = HashSet::new();
     let model_ids = model_ids
@@ -552,9 +637,7 @@ pub(crate) fn default_for_unsupported_none(
     Ok((!supports("none") && supports(default)).then(|| default.to_owned()))
 }
 
-// Generic model IDs do not establish input capabilities. Leave input_modalities
-// unspecified so Codex uses its backward-compatible text + image default.
-// In particular, never synthesize a text-only restriction for every provider.
+// Unspecified input capabilities retain Codex's text and image defaults.
 fn model_info(model: &str) -> Value {
     json!({
         "slug": model,
@@ -586,6 +669,7 @@ mod tests {
             path: "/v1/models",
             ids: ids.iter().map(|id| id.to_string()).collect(),
             limits: BTreeMap::new(),
+            inputs: BTreeMap::new(),
         }
     }
 
@@ -753,6 +837,105 @@ mod tests {
         let visible: Value = serde_json::from_slice(&codex.bytes).unwrap();
         assert!(visible.get("models_path").is_none());
         assert!(output_limits(&codex.bytes).unwrap().is_empty());
+    }
+
+    #[test]
+    fn input_sources_are_independent_of_reasoning_and_match_exact_ids() {
+        let ids = ["gpt-a", "gpt-b", "gpt-c", "gpt-a-alias"];
+        let saved = build_from_public_catalog(
+            fixture_models(&ids), false, vec![],
+            || Ok(vec![
+                json!({"slug":"gpt-a","input_modalities":["text"],
+                       "supported_reasoning_levels":[{"effort":"high"}],"default_reasoning_level":"high"}),
+                json!({"slug":"gpt-b","input_modalities":["text","image","audio"]}),
+                json!({"slug":"gpt-c","input_modalities":["text","image","audio"]}),
+            ]),
+            || Ok(Arc::new(Registry::new())),
+        ).unwrap();
+        let cache = br#"{"models":[
+            {"slug":"gpt-a","input_modalities":["text","image","audio"]},
+            {"slug":"gpt-b","input_modalities":[],"supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"low"},
+            {"slug":"gpt-c","input_modalities":["text","image"]}
+        ]}"#;
+        let bytes = codex_catalog(&saved.bytes, Some(cache), "openai_responses").unwrap();
+        let models = serde_json::from_slice::<Catalog>(&bytes).unwrap().models;
+        assert_eq!(
+            models[0]["input_modalities"],
+            json!(["text", "image", "audio"])
+        );
+        assert_eq!(models[0]["default_reasoning_level"], "high");
+        assert_eq!(
+            models[1]["input_modalities"],
+            json!(["text", "image", "audio"])
+        );
+        assert_eq!(models[1]["default_reasoning_level"], "low");
+        assert_eq!(models[2]["input_modalities"], json!(["text", "image"]));
+        assert!(models[3].get("input_modalities").is_none());
+        assert!(
+            models
+                .iter()
+                .all(|m| m.get("published_input_modalities").is_none())
+        );
+
+        let offline = build_from_public_catalog(
+            fixture_models(&["gpt-b"]),
+            false,
+            serde_json::from_slice::<Catalog>(&saved.bytes)
+                .unwrap()
+                .models,
+            || Err("offline".into()),
+            || Err("offline".into()),
+        )
+        .unwrap();
+        let bytes = codex_catalog(&offline.bytes, None, "openai_responses").unwrap();
+        let models = serde_json::from_slice::<Catalog>(&bytes).unwrap().models;
+        assert_eq!(models.len(), 1);
+        assert_eq!(
+            models[0]["input_modalities"],
+            json!(["text", "image", "audio"])
+        );
+    }
+
+    #[test]
+    fn provider_declarations_override_cache_and_respect_protocol_conversion() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr());
+        let task = thread::spawn(move || {
+            server
+                .recv()
+                .unwrap()
+                .respond(Response::from_string(
+                    r#"{"data":[
+                {"id":"restricted","input_modalities":["text"]},
+                {"id":"multimodal","input_modalities":["text","image","audio","audio","video"]},
+                {"id":"unknown","input_modalities":["video"]}
+            ]}"#,
+                ))
+                .unwrap();
+        });
+        let saved = fetch(&url, "fixture").unwrap();
+        task.join().unwrap();
+        let cache = br#"{"models":[
+            {"slug":"restricted","input_modalities":["text","image","audio"]},
+            {"slug":"multimodal","input_modalities":["text"]}
+        ]}"#;
+        for protocol in ["openai_responses", "openai_chat", "anthropic_messages"] {
+            let bytes = codex_catalog(&saved.bytes, Some(cache), protocol).unwrap();
+            let models = serde_json::from_slice::<Catalog>(&bytes).unwrap().models;
+            let expected = if protocol == "openai_responses" {
+                json!(["text", "image", "audio"])
+            } else {
+                json!(["text", "image"])
+            };
+            assert_eq!(models[0]["input_modalities"], json!(["text"]));
+            assert_eq!(models[1]["input_modalities"], expected);
+            assert!(models[2].get("input_modalities").is_none());
+            assert!(
+                models
+                    .iter()
+                    .all(|m| m.get("provider_input_modalities").is_none())
+            );
+        }
     }
 
     #[test]
