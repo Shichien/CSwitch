@@ -543,6 +543,36 @@ pub(crate) fn codex_catalog(
                 model["input_modalities"] = json!(modes);
             }
         }
+        // Only the local Codex cache may supply instructions, never provider metadata.
+        let Some(source) = cache.iter().find(|m| m["slug"] == model["slug"]) else {
+            continue;
+        };
+        if let Some(text) = source["base_instructions"].as_str() {
+            model["base_instructions"] = json!(text);
+        }
+        if source["model_messages"]["instructions_template"].is_string() {
+            model["model_messages"] = source["model_messages"].clone();
+        }
+        // Preserve user interaction without enabling unrelated route capabilities.
+        if let Some(tools) = source["experimental_supported_tools"].as_array() {
+            model["experimental_supported_tools"] = Value::Array(
+                tools
+                    .iter()
+                    .filter(|tool| {
+                        matches!(
+                            tool.as_str(),
+                            Some(
+                                "request_user_input_async"
+                                    | "send_message_to_user_async"
+                                    | "send_user_message_async"
+                                    | "request_user_input"
+                            )
+                        )
+                    })
+                    .cloned()
+                    .collect(),
+            );
+        }
     }
     Ok(serde_json::to_vec_pretty(&json!({"models": models}))?)
 }
@@ -837,6 +867,48 @@ mod tests {
         let visible: Value = serde_json::from_slice(&codex.bytes).unwrap();
         assert!(visible.get("models_path").is_none());
         assert!(output_limits(&codex.bytes).unwrap().is_empty());
+    }
+
+    #[test]
+    fn codex_interaction_requires_exact_native_metadata() {
+        let native = json!({
+            "slug":"gpt-test",
+            "base_instructions":"native",
+            "model_messages":{"instructions_template":"ask", "collaboration_modes":{"default":"default"}},
+            "experimental_supported_tools":["request_user_input_async","send_message_to_user_async","multi_agent_v2_in_code_mode","clock"]
+        });
+        let saved = json!({
+            "slug":"gpt-test-alias",
+            "base_instructions":"untrusted",
+            "model_messages":{"instructions_template":"untrusted"},
+            "experimental_supported_tools":["request_user_input_async"],
+            "supported_reasoning_levels":[{"effort":"high"}]
+        });
+        let saved = json!({"models":[{"slug":"gpt-test","provider_input_modalities":["text","image","audio"]},saved]});
+        let cache = json!({"models":[native.clone()]});
+        let bytes = codex_catalog(
+            &serde_json::to_vec(&saved).unwrap(),
+            Some(&serde_json::to_vec(&cache).unwrap()),
+            "openai_responses",
+        )
+        .unwrap();
+        let data: Catalog = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            data.models[0]["input_modalities"],
+            json!(["text", "image", "audio"])
+        );
+        let model = &data.models[0];
+        assert_eq!(model["base_instructions"], "native");
+        assert_eq!(model["model_messages"], native["model_messages"]);
+        assert_eq!(
+            model["experimental_supported_tools"],
+            json!(["request_user_input_async", "send_message_to_user_async"])
+        );
+        let alias = &data.models[1];
+        assert_eq!(alias["base_instructions"], "");
+        assert!(alias.get("model_messages").is_none());
+        assert_eq!(alias["experimental_supported_tools"], json!([]));
+        assert_eq!(alias["supported_reasoning_levels"][0]["effort"], "high");
     }
 
     #[test]
