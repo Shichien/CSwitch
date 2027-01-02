@@ -579,9 +579,34 @@ pub(crate) fn with_model_catalog(
     content: &str,
     path: Option<&std::path::Path>,
 ) -> Result<String, Box<dyn Error>> {
+    set_model_catalog(content, path, false)
+}
+
+// Only an explicit model refresh may repair a legacy picker value of `none`.
+// Switching accounts, providers or routes must preserve even this choice.
+pub(crate) fn with_refreshed_model_catalog(
+    content: &str,
+    path: Option<&std::path::Path>,
+) -> Result<String, Box<dyn Error>> {
+    set_model_catalog(content, path, true)
+}
+
+fn set_model_catalog(
+    content: &str,
+    path: Option<&std::path::Path>,
+    repair_unsupported_none: bool,
+) -> Result<String, Box<dyn Error>> {
     let mut doc = parse_config(content)?;
-    doc.remove(LEGACY_RESPONSE_STORAGE);
     let state = catalog_state(&doc)?;
+    if path.is_none()
+        && state.is_none()
+        && !doc.contains_key("cswitch_model_catalog")
+        && !doc.contains_key(LEGACY_RESPONSE_STORAGE)
+    {
+        // An account-only change must leave an unmanaged config byte-for-byte intact.
+        return Ok(content.to_owned());
+    }
+    doc.remove(LEGACY_RESPONSE_STORAGE);
     doc.remove("cswitch_model_catalog");
     if let Some((managed, previous)) = state {
         if doc.get("model_catalog_json").and_then(Item::as_str) == Some(managed.as_str()) {
@@ -602,7 +627,8 @@ pub(crate) fn with_model_catalog(
         }
     }
     if let Some(path) = path {
-        if doc.get("model_reasoning_effort").and_then(Item::as_str) == Some("none")
+        if repair_unsupported_none
+            && doc.get("model_reasoning_effort").and_then(Item::as_str) == Some("none")
             && let Some(slug) = doc.get("model").and_then(Item::as_str)
             && let Some(default) = crate::model_catalog::default_for_unsupported_none(path, slug)?
         {
@@ -623,6 +649,75 @@ pub(crate) fn with_model_catalog(
         doc["model_catalog_json"] = Item::Value(catalog);
     }
     Ok(doc.to_string())
+}
+
+// Only the official model and connection belong to the snapshot. Starting with the
+// live document also preserves deletions and settings introduced by newer clients.
+pub(crate) fn restore_official_snapshot(live: &str, saved: &str) -> Result<String, Box<dyn Error>> {
+    let mut restored = parse_config(live)?;
+    let official = parse_config(saved)?;
+    // Older, partial provider configs can omit the desktop preferences entirely.
+    // A complete managed config is authoritative, including an absent desktop table.
+    if custom_provider(&restored).is_none()
+        && catalog_state(&restored)?.is_none()
+        && let Some(defaults) = official.get("desktop").and_then(Item::as_table_like)
+    {
+        for (key, setting) in defaults.iter() {
+            if matches!(
+                key,
+                "enabled-reasoning-efforts" | "show-ultra-in-model-picker-slider"
+            ) || setting.is_table_like()
+                || restored
+                    .get("desktop")
+                    .and_then(|table| table.get(key))
+                    .is_some()
+            {
+                continue;
+            }
+            let desktop = restored
+                .entry("desktop")
+                .or_insert(Item::Table(Table::new()));
+            normalize_table(desktop);
+            desktop
+                .as_table_mut()
+                .ok_or("desktop 配置不是表")?
+                .insert(key, setting.clone());
+        }
+    }
+    if restored.get("model_provider").and_then(Item::as_str) == Some(CUSTOM_PROVIDER_ID) {
+        // CSwitch replaces only this entry. Other user-defined providers stay live.
+        if let Some(provider) = custom_provider(&official) {
+            let providers = restored
+                .entry("model_providers")
+                .or_insert(Item::Table(Table::new()))
+                .as_table_mut()
+                .ok_or("model_providers 不是表")?;
+            providers[CUSTOM_PROVIDER_ID] = Item::Table(provider.clone());
+        } else if let Some(providers) = restored
+            .get_mut("model_providers")
+            .and_then(Item::as_table_mut)
+        {
+            providers.remove(CUSTOM_PROVIDER_ID);
+            if providers.is_empty() {
+                restored.remove("model_providers");
+            }
+        }
+    }
+    for key in [
+        "model",
+        "model_provider",
+        "openai_base_url",
+        "experimental_bearer_token",
+    ] {
+        if let Some(setting) = official.get(key) {
+            restored[key] = setting.clone();
+        } else {
+            restored.remove(key);
+        }
+    }
+    // The live ownership marker records the user's last catalog. A manually
+    // replaced or removed pointer takes precedence over the old official snapshot.
+    with_model_catalog(&restored.to_string(), None)
 }
 
 pub(crate) fn build_official_config(original: &str) -> Result<String, Box<dyn Error>> {
@@ -757,6 +852,171 @@ mod managed_catalog_tests {
     use std::path::Path;
 
     #[test]
+    fn provider_and_official_snapshots_follow_live_effort_in_both_directions() {
+        let original = "model='official'\nmodel_reasoning_effort='medium'\n[desktop]\nkeep=true\n";
+        let old_provider = "model_provider='custom'\nmodel_reasoning_effort='low'\n[model_providers.custom]\nname='old'\n";
+        let mut live = original.to_string();
+        for level in ["ultra", "high", "max", "none", "xhigh", "low"] {
+            let mut doc = parse_config(&live).unwrap();
+            doc["model_reasoning_effort"] = value(level);
+            let custom = build_provider_config_from_snapshot(
+                &doc.to_string(),
+                old_provider,
+                "first",
+                "https://first.example",
+                "fixture",
+            )
+            .unwrap();
+            let second = build_provider_config_from_snapshot(
+                &custom,
+                old_provider,
+                "second",
+                "https://second.example",
+                "fixture",
+            )
+            .unwrap();
+            live = restore_official_snapshot(&second, original).unwrap();
+            for text in [&custom, &second, &live] {
+                let doc = parse_config(text).unwrap();
+                assert_eq!(doc["model_reasoning_effort"].as_str(), Some(level));
+                assert_eq!(doc["desktop"]["keep"].as_bool(), Some(true));
+            }
+        }
+    }
+
+    #[test]
+    fn resetting_effort_and_picker_options_does_not_resurrect_saved_preferences() {
+        let saved = "model_reasoning_effort='ultra'\n[desktop]\nkeep=true\nenabled-reasoning-efforts=['ultra']\nshow-ultra-in-model-picker-slider=true\n";
+        let restored = restore_official_snapshot("model_provider='custom'\n", saved).unwrap();
+        let doc = parse_config(&restored).unwrap();
+        assert!(!doc.contains_key("model_reasoning_effort"));
+        assert_eq!(doc["desktop"]["keep"].as_bool(), Some(true));
+        assert!(doc["desktop"].get("enabled-reasoning-efforts").is_none());
+        assert!(
+            doc["desktop"]
+                .get("show-ultra-in-model-picker-slider")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn restores_only_official_connection_and_model_over_live_preferences() {
+        let saved = r#"model = 'official'
+model_provider = 'openai'
+openai_base_url = 'https://official.test/v1'
+model_catalog_json = 'stale.json'
+model_reasoning_effort = 'low'
+[agents.old]
+description = 'deleted'
+[features]
+multi_agent = false
+[mcp_servers.old]
+command = 'deleted'
+[model_providers.custom]
+name = 'original custom'
+[model_providers.removed]
+name = 'removed'
+[desktop]
+localeOverride = 'old'
+show-ultra-in-model-picker-slider = true
+"#;
+        let live = r#"model = 'third-party'
+model_provider = 'custom'
+model_catalog_json = 'user.json'
+model_reasoning_effort = 'ultra'
+model_verbosity = 'high'
+desktop = { localeOverride = 'new', future_setting = true }
+[agents.reviewer]
+description = 'live' # user note
+[features]
+multi_agent = true
+[plugins.example]
+enabled = true
+[[hooks.Stop]]
+matcher = 'live'
+[projects.'new-project']
+trust_level = 'trusted'
+[model_providers.custom]
+name = 'switched'
+[model_providers.personal]
+name = 'added'
+"#;
+        let managed = with_model_catalog(live, Some(Path::new("managed.json"))).unwrap();
+        let text = restore_official_snapshot(&managed, saved).unwrap();
+        let doc = parse_config(&text).unwrap();
+        assert_eq!(doc["model"].as_str(), Some("official"));
+        assert_eq!(doc["model_provider"].as_str(), Some("openai"));
+        assert_eq!(
+            doc["openai_base_url"].as_str(),
+            Some("https://official.test/v1")
+        );
+        assert_eq!(doc["model_catalog_json"].as_str(), Some("user.json"));
+        assert!(catalog_state(&doc).unwrap().is_none());
+        assert_eq!(doc["model_reasoning_effort"].as_str(), Some("ultra"));
+        assert_eq!(doc["model_verbosity"].as_str(), Some("high"));
+        assert_eq!(doc["desktop"]["localeOverride"].as_str(), Some("new"));
+        assert_eq!(doc["desktop"]["future_setting"].as_bool(), Some(true));
+        assert!(
+            doc["desktop"]
+                .get("show-ultra-in-model-picker-slider")
+                .is_none()
+        );
+        assert_eq!(
+            doc["agents"]["reviewer"]["description"].as_str(),
+            Some("live")
+        );
+        assert!(text.contains("# user note"));
+        assert!(doc["agents"].get("old").is_none());
+        assert!(doc.get("mcp_servers").is_none());
+        assert_eq!(doc["features"]["multi_agent"].as_bool(), Some(true));
+        assert_eq!(doc["plugins"]["example"]["enabled"].as_bool(), Some(true));
+        assert_eq!(doc["hooks"]["Stop"][0]["matcher"].as_str(), Some("live"));
+        assert_eq!(
+            doc["projects"]["new-project"]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["name"].as_str(),
+            Some("original custom")
+        );
+        assert_eq!(
+            doc["model_providers"]["personal"]["name"].as_str(),
+            Some("added")
+        );
+        assert!(doc["model_providers"].get("removed").is_none());
+    }
+
+    #[test]
+    fn restores_external_catalog_edits_and_respects_deleted_sections() {
+        let saved = "model_catalog_json='old.json'\n[desktop]\nlocaleOverride='old'\n[agents]\nmax_threads=4\n[features]\nmulti_agent=true\n";
+        let live = "model_provider='custom'\n[model_providers.custom]\nname='provider'\n[mcp_servers.new]\ncommand='new'\n";
+        for (prefix, expected) in [
+            ("", None),
+            (
+                "model_catalog_json='external.json'\n",
+                Some("external.json"),
+            ),
+        ] {
+            let text = restore_official_snapshot(&format!("{prefix}{live}"), saved).unwrap();
+            let doc = parse_config(&text).unwrap();
+            for key in [
+                "desktop",
+                "agents",
+                "features",
+                "model_provider",
+                "model_providers",
+            ] {
+                assert!(!doc.contains_key(key), "{key} was restored");
+            }
+            assert_eq!(
+                doc.get("model_catalog_json").and_then(Item::as_str),
+                expected
+            );
+            assert_eq!(doc["mcp_servers"]["new"]["command"].as_str(), Some("new"));
+        }
+    }
+
+    #[test]
     fn only_replaces_none_with_an_explicit_supported_default_for_the_selected_model() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("models.json");
@@ -775,13 +1035,21 @@ mod managed_catalog_tests {
             ("unknown", "none", "none"),
         ] {
             let initial = format!("model='{slug}'\nmodel_reasoning_effort='{before}' # keep\n");
-            let result = with_model_catalog(&initial, Some(&path)).unwrap();
+            let switched = with_model_catalog(&initial, Some(&path)).unwrap();
+            assert_eq!(
+                parse_config(&switched).unwrap()["model_reasoning_effort"].as_str(),
+                Some(before)
+            );
+            let result = with_refreshed_model_catalog(&initial, Some(&path)).unwrap();
             assert_eq!(
                 parse_config(&result).unwrap()["model_reasoning_effort"].as_str(),
                 Some(after)
             );
             assert!(result.contains("# keep"));
-            assert_eq!(with_model_catalog(&result, Some(&path)).unwrap(), result);
+            assert_eq!(
+                with_refreshed_model_catalog(&result, Some(&path)).unwrap(),
+                result
+            );
         }
         let result = with_model_catalog("model='new'\n", Some(&path)).unwrap();
         assert!(!result.contains("model_reasoning_effort"));

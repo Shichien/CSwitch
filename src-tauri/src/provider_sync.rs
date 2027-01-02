@@ -817,8 +817,22 @@ fn finish_failed_transaction<T>(
     }
 }
 
-struct SyncLock {
+pub(crate) struct SyncLock {
     _files: Vec<File>,
+}
+
+// The offline catalog command must never perform recovery: a pending transaction
+// may own credentials, history, route settings or the configuration itself.
+pub(crate) fn lock_for_catalog_update(codex_home: &Path) -> Result<SyncLock, Box<dyn Error>> {
+    let guard = acquire_operation_lock(codex_home)?;
+    for journal in [TRANSACTION_FILE, LEGACY_TRANSACTION_FILE] {
+        match fs::symlink_metadata(codex_home.join(journal)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err("存在未完成的同步，请先在 CSwitch 中恢复后再刷新目录".into()),
+        }
+    }
+    Ok(guard)
 }
 
 fn acquire_operation_lock(codex_home: &Path) -> Result<SyncLock, Box<dyn Error>> {

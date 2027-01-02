@@ -328,12 +328,11 @@ pub(crate) fn save_provider_inner(
     };
     let previous = existing
         .as_ref()
-        .filter(|p| p.record.api_url == api_url && p.record.protocol == detection.protocol)
-        .and_then(|p| p.catalog.as_deref());
+        .and_then(|p| matching_catalog(p, &api_url, &detection.protocol));
     let catalog = model_catalog::fetch_with_auth(
         &api_url,
         &key,
-        detection.anthropic_auth,
+        &detection.protocol,
         detection.models,
         previous,
     )?;
@@ -945,6 +944,18 @@ where
     Ok(live)
 }
 
+fn matching_catalog<'a>(
+    provider: &'a profiles::ProviderProfile,
+    api_url: &str,
+    protocol: &str,
+) -> Option<&'a [u8]> {
+    if provider.record.api_url == api_url && provider.record.protocol == protocol {
+        provider.catalog.as_deref()
+    } else {
+        None
+    }
+}
+
 fn fetch_saved_catalog(
     provider: &profiles::ProviderProfile,
     key: &str,
@@ -952,7 +963,7 @@ fn fetch_saved_catalog(
     model_catalog::fetch_with_auth(
         &provider.record.api_url,
         key,
-        provider.record.protocol == "anthropic_messages",
+        &provider.record.protocol,
         None,
         provider.catalog.as_deref(),
     )
@@ -1017,7 +1028,7 @@ fn apply_refreshed_catalog(
         return Ok(());
     }
     let path = profiles.codex_catalog_path(id)?;
-    let updated = config::with_model_catalog(&original, path.as_deref())?;
+    let updated = config::with_refreshed_model_catalog(&original, path.as_deref())?;
     if updated != original {
         provider_sync::apply_configuration_state(
             codex_home,
@@ -1102,9 +1113,9 @@ where
         let catalog = model_catalog::fetch_with_auth(
             &target.record.api_url,
             &key,
-            detection.anthropic_auth,
+            &detection.protocol,
             detection.models,
-            target.catalog.as_deref(),
+            matching_catalog(&target, &target.record.api_url, &detection.protocol),
         )?;
         catalog_warnings = catalog.warnings;
         let source = std::str::from_utf8(&target.config)?;
@@ -1490,33 +1501,14 @@ pub(crate) fn switch_to_official_with_progress(
     let original = read_optional_file(&codex_home.join("config.toml"))?;
     let original_bytes = original.as_deref().unwrap_or_default();
     let original_text = std::str::from_utf8(original_bytes)?;
-    let active_is_official = is_official_config(original_text)?
-        || profiles
-            .load_settings()?
-            .official_route
-            .as_ref()
-            .is_some_and(|route| {
-                route.config_provider == "openai"
-                    && verify_route_config(original_text, route).is_ok()
-            });
-    if !active_is_official {
+    // An active route describes the local relay, not its selected provider's direct config.
+    if !is_official_config(original_text)? && profiles.load_settings()?.official_route.is_none() {
         let records = profiles.list_providers()?;
         if let Some(id) = detect_active_provider_id(codex_home, &profiles, &records)? {
             snapshot_provider_without_clobbering_key(&profiles, &id, original_bytes)?;
         }
     }
-    let official_config = if active_is_official {
-        official_snapshot_config(original_text, &profiles)?.into_bytes()
-    } else if !saved_config.is_empty() {
-        saved_config
-    } else {
-        build_official_config(original_text)?.into_bytes()
-    };
-    let official_config = if is_official_config(std::str::from_utf8(&official_config)?)? {
-        official_config
-    } else {
-        build_official_config(std::str::from_utf8(&official_config)?)?.into_bytes()
-    };
+    let official_config = official_snapshot_config(original_text, &profiles)?.into_bytes();
     profiles.save_official(&official_config, &official_auth)?;
     report_history_stage(progress, 6, TOTAL);
     let mut report = activate_official(
@@ -1603,13 +1595,26 @@ fn capture_official_profile(
 }
 
 fn official_snapshot_config(text: &str, profiles: &ProfileStore) -> Result<String, Box<dyn Error>> {
+    let mut direct = text.to_owned();
     if let Some(route) = profiles.load_settings()?.official_route
-        && route.config_provider == "openai"
-        && verify_route_config(text, &route).is_ok()
+        && config::provider_base_url(text, route.active_config_provider())?.as_deref()
+            == Some(route.local_base_url.as_str())
     {
-        return config::restore_route_config(text, &route);
+        verify_route_config(text, &route)?;
+        direct = config::restore_route_config(text, &route)?;
     }
-    Ok(text.to_string())
+    if is_official_config(&direct)? {
+        return config::with_model_catalog(&direct, None);
+    }
+    // A resident route can belong to a custom provider even when its outlet is
+    // official. Keep the original official connection in the account snapshot.
+    if let Some(saved) = profiles.load_official_config()?.filter(|b| !b.is_empty())
+        && is_official_config(std::str::from_utf8(&saved)?)?
+    {
+        return config::restore_official_snapshot(&direct, std::str::from_utf8(&saved)?);
+    }
+    // Older versions could save the custom route itself as the official config.
+    build_official_config(&direct)
 }
 
 fn report_history_stage(progress: &ProgressReporter, current: u32, total: u32) {
@@ -1657,14 +1662,7 @@ fn activate_official(
     official_config: &[u8],
     official_auth: &[u8],
 ) -> Result<ProviderSyncReport, Box<dyn Error>> {
-    let official_text = std::str::from_utf8(official_config)?;
-    let cleaned;
-    let official_config = if parse_config(official_text)?.contains_key("cswitch_model_catalog") {
-        cleaned = config::with_model_catalog(official_text, None)?;
-        cleaned.as_bytes()
-    } else {
-        official_config
-    };
+    let official_config = config::with_model_catalog(std::str::from_utf8(official_config)?, None)?;
     let profiles = ProfileStore::new(codex_home);
     let mut settings = profiles.load_settings()?;
     let settings_update = if settings.official_route.take().is_some() {
@@ -1675,7 +1673,7 @@ fn activate_official(
     let report = provider_sync::apply_official_state(
         codex_home,
         original_config,
-        official_config,
+        official_config.as_bytes(),
         official_auth,
         settings_update.as_deref(),
     )?;
@@ -1836,6 +1834,7 @@ where
     }
     let mut report = if let Some(route) = settings.official_route.as_mut() {
         if route.resident && route.http_transport.is_some() {
+            let updated = config::with_model_catalog(text, None)?;
             let prepared = gateway::prepare_resident(
                 home,
                 "openai",
@@ -1845,7 +1844,7 @@ where
             let mut report = provider_sync::apply_route_state(
                 home,
                 original.as_deref(),
-                text.as_bytes(),
+                updated.as_bytes(),
                 None,
                 AuthUpdate::Replace(&auth),
                 &serde_json::to_vec_pretty(&settings)?,
@@ -1866,13 +1865,12 @@ where
             )?;
         }
         let config = if is_official_config(text)? {
-            text.as_bytes().to_vec()
-        } else if let Some(saved) = profiles.load_official_config()?.filter(|b| !b.is_empty()) {
-            build_official_config(std::str::from_utf8(&saved)?)?.into_bytes()
+            text.to_owned()
         } else {
-            build_official_config(text)?.into_bytes()
+            // A selected account must use its own auth rather than a saved bearer.
+            build_official_config(&official_snapshot_config(text, &profiles)?)?
         };
-        activate_official(home, original.as_deref(), &config, &auth)?
+        activate_official(home, original.as_deref(), config.as_bytes(), &auth)?
     };
     // The live-file transaction is committed. Snapshot/cleanup errors are warnings,
     // never report a failed switch after the selected account is already active.

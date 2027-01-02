@@ -75,6 +75,99 @@ fn failed_or_cancelled_add_does_not_change_active_credentials() {
 }
 
 #[test]
+fn selected_account_restores_official_settings_but_keeps_the_last_live_effort() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join("config.toml");
+    let profiles = ProfileStore::new(home);
+    profiles
+        .save_official_config(
+            b"model='official'\nmodel_reasoning_effort='medium'\n[desktop]\nkeep=42\n",
+        )
+        .unwrap();
+    let account = Store::new(home)
+        .save(&auth("b", "b", "b@example.invalid", "b-token"))
+        .unwrap();
+    let custom = "model_provider='custom'\nmodel='other'\nmodel_reasoning_effort='high'\n";
+    fs::write(&path, custom).unwrap();
+    switch_official_account_with(
+        home,
+        &account.id,
+        &ProgressReporter::default(),
+        || {
+            // Codex can persist the user's most recent picker choice while closing.
+            fs::write(&path, format!(
+                "{}[desktop]\nenabled-reasoning-efforts=['high','ultra']\nshow-ultra-in-model-picker-slider=true\n",
+                custom.replace("'high'", "'ultra'")
+            ))?;
+            Ok(true)
+        },
+        validate_same,
+    )
+    .unwrap();
+    let restored = fs::read_to_string(&path).unwrap();
+    let doc = parse_config(&restored).unwrap();
+    assert_eq!(doc["model_reasoning_effort"].as_str(), Some("ultra"));
+    assert_eq!(doc["model"].as_str(), Some("official"));
+    assert_eq!(doc["desktop"]["keep"].as_integer(), Some(42));
+    assert_eq!(
+        doc["desktop"]["show-ultra-in-model-picker-slider"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        doc["desktop"]["enabled-reasoning-efforts"][1].as_str(),
+        Some("ultra")
+    );
+    assert_eq!(
+        profiles.load_official_config().unwrap().unwrap(),
+        restored.as_bytes()
+    );
+}
+
+#[test]
+fn selected_account_retains_live_feature_edits_and_an_external_catalog() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let profiles = ProfileStore::new(home);
+    profiles.save_official_config(
+        b"model='official'\nmodel_catalog_json='old.json'\n[agents.old]\ndescription='removed'\n[features]\nmulti_agent=false\n",
+    ).unwrap();
+    let account = Store::new(home)
+        .save(&auth("b", "b", "b@example.invalid", "b-token"))
+        .unwrap();
+    let path = home.join("config.toml");
+    let live = "model_provider='custom'\nmodel='other'\nmodel_catalog_json='external.json'\n[model_providers.custom]\nname='third'\n[model_providers.other]\nname='user'\n[agents.reviewer]\ndescription='live'\n";
+    fs::write(&path, live).unwrap();
+    switch_official_account_with(
+        home,
+        &account.id,
+        &ProgressReporter::default(),
+        || Ok(true),
+        validate_same,
+    )
+    .unwrap();
+    let restored = fs::read_to_string(&path).unwrap();
+    let doc = parse_config(&restored).unwrap();
+    assert_eq!(doc["model"].as_str(), Some("official"));
+    assert_eq!(doc["model_catalog_json"].as_str(), Some("external.json"));
+    assert!(doc["agents"].get("old").is_none());
+    assert!(doc.get("features").is_none());
+    assert_eq!(
+        doc["agents"]["reviewer"]["description"].as_str(),
+        Some("live")
+    );
+    assert_eq!(
+        doc["model_providers"]["other"]["name"].as_str(),
+        Some("user")
+    );
+    assert!(doc["model_providers"].get("custom").is_none());
+    assert_eq!(
+        profiles.load_official_config().unwrap().unwrap(),
+        restored.as_bytes()
+    );
+}
+
+#[test]
 fn switching_preserves_last_rotation_and_switches_only_selected_identity() {
     let home = tempdir().unwrap();
     let home = home.path();
@@ -237,7 +330,7 @@ fn resident_account_switch_keeps_port_config_history_and_forwards_selected_crede
     write_live(home, &a);
     fs::write(
         home.join("config.toml"),
-        format!("model='fixture'\nopenai_base_url='{base}'\n"),
+        format!("model='fixture'\nmodel_reasoning_effort='ultra'\nopenai_base_url='{base}'\n"),
     )
     .unwrap();
     let store = Store::new(home);
@@ -327,14 +420,57 @@ fn resident_account_switch_keeps_port_config_history_and_forwards_selected_crede
         fs::read_dir(home.join("cswitch-backups")).unwrap().count(),
         before
     );
-    switch_official_account_with(
-        home,
-        &arow.id,
-        &ProgressReporter::default(),
-        || Ok(true),
-        validate_same,
-    )
-    .unwrap();
+    // Switching to a different official account from a third-party outlet must
+    // release its model catalog in the same transaction as the route change.
+    for (target, previous) in [
+        (&arow.id, None),
+        (&b.id, Some("user.json")),
+        (&arow.id, None),
+    ] {
+        let mut settings = profiles.load_settings().unwrap();
+        settings.official_route.as_mut().unwrap().provider_id = "fixture".into();
+        profiles.save_settings(&settings).unwrap();
+        let mut text = std::str::from_utf8(&config).unwrap().to_owned();
+        if let Some(previous) = previous {
+            text.push_str(&format!("model_catalog_json='{previous}'\n"));
+        }
+        let routed = config::with_model_catalog(&text, Some(Path::new("managed.json"))).unwrap();
+        fs::write(home.join("config.toml"), routed).unwrap();
+        switch_official_account_with(
+            home,
+            target,
+            &ProgressReporter::default(),
+            || Ok(true),
+            validate_same,
+        )
+        .unwrap();
+        let current_route = profiles.load_settings().unwrap().official_route.unwrap();
+        assert_eq!(current_route.provider_id, "openai");
+        assert_eq!(current_route.local_base_url, route.local_base_url);
+        let active = fs::read_to_string(home.join("config.toml")).unwrap();
+        verify_route_config(&active, &current_route).unwrap();
+        let snapshot =
+            String::from_utf8(profiles.load_official_config().unwrap().unwrap()).unwrap();
+        assert_eq!(
+            config::provider_base_url(&snapshot, "openai")
+                .unwrap()
+                .as_deref(),
+            Some(base.as_str())
+        );
+        for text in [active, snapshot] {
+            let doc = parse_config(&text).unwrap();
+            assert!(config::catalog_state(&doc).unwrap().is_none());
+            assert_eq!(
+                doc.get("model_catalog_json").and_then(|item| item.as_str()),
+                previous
+            );
+            assert_eq!(doc["model_reasoning_effort"].as_str(), Some("ultra"));
+        }
+    }
+    assert_eq!(
+        fs::read(home.join("state_5.sqlite")).unwrap(),
+        b"history stays untouched"
+    );
     assert_eq!(
         crate::official_accounts::identity(&fs::read(home.join("auth.json")).unwrap())
             .unwrap()

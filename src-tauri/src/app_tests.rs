@@ -292,6 +292,22 @@ fn stores_multiple_providers_with_independent_credentials_and_catalogs() {
 }
 
 #[test]
+fn redetection_reuses_a_catalog_only_for_the_same_endpoint_and_protocol() {
+    let home = tempdir().unwrap();
+    let url = "https://one.example/v1";
+    let record = save_fixture_provider(home.path(), "fixture", url, "fixture", &["shared"]);
+    let profile = ProfileStore::new(home.path())
+        .load_provider(&record.id)
+        .unwrap();
+    assert_eq!(
+        matching_catalog(&profile, url, "openai_responses"),
+        profile.catalog.as_deref()
+    );
+    assert!(matching_catalog(&profile, url, "anthropic_messages").is_none());
+    assert!(matching_catalog(&profile, "https://two.example/v1", "openai_responses").is_none());
+}
+
+#[test]
 fn refreshing_active_models_repoints_only_the_managed_catalog() {
     let directory = tempdir().unwrap();
     let home = directory.path();
@@ -337,7 +353,7 @@ fn refreshing_active_models_repoints_only_the_managed_catalog() {
     );
     assert_eq!(
         updated,
-        config::with_model_catalog(&live, expected.as_deref()).unwrap()
+        config::with_refreshed_model_catalog(&live, expected.as_deref()).unwrap()
     );
     assert_eq!(fs::read(home.join("auth.json")).unwrap(), saved.auth);
 }
@@ -853,6 +869,33 @@ fn official_activation_cleans_legacy_storage_setting_from_saved_config() {
     assert_eq!(
         fs::read(home.path().join("config.toml")).unwrap(),
         b"model = 'keep'\n"
+    );
+}
+
+#[test]
+fn official_activation_and_snapshots_release_both_catalog_markers_only() {
+    let current = config::with_model_catalog(
+        "model_catalog_json = 'user.json'\n[agents]\nmax_threads=8\n",
+        Some(Path::new("managed.json")),
+    )
+    .unwrap();
+    let legacy = "model_catalog_json='managed.json'\n[agents]\nmax_threads=8\n[cswitch_model_catalog]\nmanaged='managed.json'\nprevious='user.json'\n";
+    for original in [current.as_str(), legacy] {
+        let home = tempdir().unwrap();
+        let store = ProfileStore::new(home.path());
+        let snapshot = official_snapshot_config(original, &store).unwrap();
+        activate_official(home.path(), None, original.as_bytes(), b"{}").unwrap();
+        let active = fs::read_to_string(home.path().join("config.toml")).unwrap();
+        assert_eq!(active, snapshot);
+        let doc = parse_config(&active).unwrap();
+        assert_eq!(doc["model_catalog_json"].as_str(), Some("user.json"));
+        assert!(config::catalog_state(&doc).unwrap().is_none());
+        assert_eq!(doc["agents"]["max_threads"].as_integer(), Some(8));
+    }
+    let external = "model_catalog_json = 'user.json' # my catalog\nmodel_providers = { other = { name = 'other' } }\n";
+    assert_eq!(
+        config::with_model_catalog(external, None).unwrap(),
+        external
     );
 }
 
@@ -1541,6 +1584,52 @@ fn official_snapshot_never_restores_a_retired_local_proxy() {
         official_snapshot_config(external, &store).unwrap(),
         external
     );
+}
+
+#[test]
+fn snapshot_of_a_custom_route_keeps_official_connection_and_live_preferences() {
+    let home = tempdir().unwrap();
+    let store = ProfileStore::new(home.path());
+    let direct = "model_provider='custom'\nmodel='third'\nmodel_catalog_json='user.json'\n[model_providers.custom]\nname='third'\nbase_url='https://third.test/v1'\n[agents]\nmax_threads=7\n";
+    let route = profiles::OfficialRoute {
+        native_openai: false,
+        resident: true,
+        http_transport: Some(config::capture_route_transport(direct, "custom").unwrap()),
+        direct_provider_id: Some("fixture".into()),
+        provider_id: "openai".into(),
+        config_provider: "custom".into(),
+        previous_base_url: config::provider_base_url(direct, "custom").unwrap(),
+        local_base_url: "http://127.0.0.1:1234/v1".into(),
+    };
+    let routed = config::with_http_route(direct, "custom", &route.local_base_url).unwrap();
+    let routed = config::with_model_catalog(&routed, Some(Path::new("managed.json"))).unwrap();
+    store
+        .save_settings(&AppSettings {
+            keep_official_auth: true,
+            official_route: Some(route),
+        })
+        .unwrap();
+    for previous in [None, Some(routed.as_str())] {
+        if let Some(previous) = previous {
+            store.save_official_config(previous.as_bytes()).unwrap();
+        }
+        let snapshot = official_snapshot_config(&routed, &store).unwrap();
+        assert!(is_official_config(&snapshot).unwrap());
+        assert!(!snapshot.contains("127.0.0.1"));
+        assert!(!snapshot.contains("managed.json"));
+    }
+    store.save_official_config(b"model='official'\nopenai_base_url='https://official.test/v1'\n[agents]\nmax_threads=2\n").unwrap();
+    let snapshot = official_snapshot_config(&routed, &store).unwrap();
+    let doc = parse_config(&snapshot).unwrap();
+    assert!(is_official_config(&snapshot).unwrap());
+    assert_eq!(doc["model"].as_str(), Some("official"));
+    assert_eq!(
+        doc["openai_base_url"].as_str(),
+        Some("https://official.test/v1")
+    );
+    assert_eq!(doc["model_catalog_json"].as_str(), Some("user.json"));
+    assert!(doc.get("model_providers").is_none());
+    assert_eq!(doc["agents"]["max_threads"].as_integer(), Some(7));
 }
 
 #[test]

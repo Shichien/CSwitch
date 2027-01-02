@@ -1,8 +1,19 @@
+mod capabilities;
+#[cfg(test)]
+mod capabilities_tests;
+
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(crate) struct CatalogPreferences {
+    pub context_window: Option<i64>,
+    pub service_tier: Option<String>,
+    pub lite_preserves_search: bool,
+}
 
 const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Debug)]
@@ -18,6 +29,7 @@ pub(crate) struct ProviderModels {
     ids: Vec<String>,
     limits: BTreeMap<String, u64>,
     inputs: BTreeMap<String, Value>,
+    capabilities: BTreeMap<String, Value>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -28,13 +40,13 @@ struct Catalog {
 
 #[cfg(test)]
 pub fn fetch(api_url: &str, api_key: &str) -> Result<ModelCatalog, Box<dyn Error>> {
-    fetch_with_auth(api_url, api_key, false, None, None)
+    fetch_with_auth(api_url, api_key, "openai_responses", None, None)
 }
 
 pub fn fetch_with_auth(
     api_url: &str,
     api_key: &str,
-    anthropic_auth: bool,
+    protocol: &str,
     prefetched: Option<ProviderModels>,
     previous: Option<&[u8]>,
 ) -> Result<ModelCatalog, Box<dyn Error>> {
@@ -45,7 +57,8 @@ pub fn fetch_with_auth(
         Ok(saved) => (saved.unwrap_or_default(), None),
         Err(error) => (Catalog::default(), Some(error)),
     };
-    let models = match prefetched {
+    let anthropic_auth = protocol == "anthropic_messages";
+    let mut models = match prefetched {
         Some(models) => models,
         None => fetch_provider_models(
             &client,
@@ -55,6 +68,20 @@ pub fn fetch_with_auth(
             saved.models_path.as_deref(),
         )?,
     };
+    if protocol == "openai_responses"
+        && models.ids.iter().any(|id| {
+            id.starts_with("gpt-")
+                && models
+                    .capabilities
+                    .get(id)
+                    .and_then(|fields| fields.get("multi_agent_version"))
+                    .is_none()
+        })
+    {
+        // Some Responses providers return only ids from the normal listing.
+        // A manifest is optional. It never changes model membership or order.
+        enrich_codex_models(&client, api_url, api_key, &mut models, &saved.models);
+    }
     let mut catalog = build_from_public_catalog(
         models,
         anthropic_auth,
@@ -94,6 +121,7 @@ pub(crate) fn fetch_provider_models(
         let endpoint = format!("{base}{path}");
         let mut limits = BTreeMap::new();
         let mut inputs = BTreeMap::new();
+        let mut capabilities = BTreeMap::new();
         let mut after: Option<String> = None;
         let mut cursors = HashSet::new();
         let mut models = Vec::new();
@@ -157,6 +185,10 @@ pub(crate) fn fetch_provider_models(
                 if let Some(modes) = input_modalities(&model["input_modalities"]) {
                     inputs.insert(id.to_owned(), json!(modes));
                 }
+                let fields = capabilities::provider(model);
+                if !fields.is_empty() {
+                    capabilities.insert(id.to_owned(), Value::Object(fields));
+                }
                 models.push(id.to_string());
             }
             if payload["has_more"] != true {
@@ -169,6 +201,7 @@ pub(crate) fn fetch_provider_models(
                     ids: models,
                     limits,
                     inputs,
+                    capabilities,
                 });
             }
             let cursor = payload["last_id"]
@@ -182,6 +215,68 @@ pub(crate) fn fetch_provider_models(
         }
     }
     Err("供应商的 /v1/models 与 /models 均不存在".into())
+}
+
+// Use the already verified list URL, never a URL supplied in a response or an old profile.
+fn enrich_codex_models(
+    client: &reqwest::blocking::Client,
+    api_url: &str,
+    api_key: &str,
+    provider: &mut ProviderModels,
+    previous: &[Value],
+) {
+    let endpoint = format!("{}{}", crate::config::api_base(api_url), provider.path);
+    if endpoint != format!("{}/models", provider.base) {
+        return;
+    }
+    let fetched = client
+        .get(endpoint)
+        .query(&[("format", "codex")])
+        .bearer_auth(api_key)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .and_then(|r| r.json::<Catalog>());
+    let rows = match &fetched {
+        Ok(manifest) => &manifest.models[..],
+        Err(_) => previous,
+    };
+    let ids = provider
+        .ids
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    for row in rows {
+        let Some(id) = row["slug"].as_str().filter(|id| ids.contains(id)) else {
+            continue;
+        };
+        let (source, inputs) = if fetched.is_ok() {
+            (row, &row["input_modalities"])
+        } else {
+            (
+                &row["provider_capabilities"],
+                &row["provider_input_modalities"],
+            )
+        };
+        if let Some(modes) = input_modalities(inputs) {
+            provider
+                .inputs
+                .entry(id.into())
+                .or_insert_with(|| json!(modes));
+        }
+        let fields = capabilities::provider(source);
+        if !fields.is_empty() {
+            let entry = provider
+                .capabilities
+                .entry(id.into())
+                .or_insert_with(|| json!({}));
+            for (key, v) in fields {
+                if entry.get(&key).is_none() {
+                    entry[key] = v;
+                }
+            }
+        }
+    }
 }
 
 const DEFAULT_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -410,11 +505,12 @@ fn build_from_public_catalog(
     let mut warnings = Vec::new();
     let mut known = Vec::new();
     let mut published = BTreeMap::new();
+    let mut published_capabilities = BTreeMap::new();
     if provider.ids.iter().any(|id| id.starts_with("gpt-")) {
-        let field = match load_openai() {
+        let fresh = match load_openai() {
             Ok(models) => {
                 known = models;
-                "input_modalities"
+                true
             }
             Err(error) => {
                 warnings.push(format!("模型列表已获取，OpenAI 官方目录未更新。\n{error}"));
@@ -424,14 +520,27 @@ fn build_from_public_catalog(
                         .filter(|m| m["slug"].as_str().is_some_and(|id| id.starts_with("gpt-")))
                         .cloned(),
                 );
-                "published_input_modalities"
+                false
             }
         };
         for model in &known {
-            if let Some(id) = model["slug"].as_str()
-                && let Some(modes) = input_modalities(&model[field])
-            {
+            let Some(id) = model["slug"].as_str() else {
+                continue;
+            };
+            let (source, inputs) = if fresh {
+                (model, &model["input_modalities"])
+            } else {
+                (
+                    &model["published_capabilities"],
+                    &model["published_input_modalities"],
+                )
+            };
+            if let Some(modes) = input_modalities(inputs) {
                 published.insert(id.to_owned(), json!(modes));
+            }
+            let fields = capabilities::published(source);
+            if !fields.is_empty() {
+                published_capabilities.insert(id.to_owned(), Value::Object(fields));
             }
         }
     }
@@ -469,13 +578,22 @@ fn build_from_public_catalog(
     // Only the upstream list controls membership, even when metadata is offline.
     let mut models = model_entries(provider.ids, &known)?;
     for model in &mut models {
-        let id = model["slug"].as_str().expect("model_info sets slug");
-        let limit = provider.limits.get(id);
+        let id = model["slug"]
+            .as_str()
+            .expect("model_info sets slug")
+            .to_owned();
+        let limit = provider.limits.get(&id);
+        if let Some(fields) = provider.capabilities.remove(&id) {
+            model["provider_capabilities"] = fields;
+        }
+        if let Some(fields) = published_capabilities.remove(&id) {
+            model["published_capabilities"] = fields;
+        }
         // Keep provenance in the private snapshot. Older CSwitch versions wrote
         // a synthetic input_modalities: [text] which is not a provider declaration.
-        if let Some(modes) = provider.inputs.remove(id) {
+        if let Some(modes) = provider.inputs.remove(&id) {
             model["provider_input_modalities"] = modes;
-        } else if let Some(modes) = published.remove(id) {
+        } else if let Some(modes) = published.remove(&id) {
             model["published_input_modalities"] = modes;
         }
         if let Some(limit) = limit {
@@ -502,77 +620,55 @@ where
     build_with_reasoning(model_ids, &[])
 }
 
-pub(crate) fn codex_catalog(
+#[cfg(test)]
+fn codex_catalog(
     saved: &[u8],
     cache: Option<&[u8]>,
     protocol: &str,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    codex_catalog_with_context(saved, cache, protocol, &CatalogPreferences::default())
+}
+
+pub(crate) fn codex_catalog_with_context(
+    saved: &[u8],
+    cache: Option<&[u8]>,
+    protocol: &str,
+    preferences: &CatalogPreferences,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let saved = serde_json::from_slice::<Catalog>(saved)?.models;
+    // A partially written, optional CLI cache must not block a switch.
     let cache = cache
-        .map(serde_json::from_slice::<Catalog>)
-        .transpose()?
+        .and_then(|bytes| serde_json::from_slice::<Catalog>(bytes).ok())
         .unwrap_or_default()
         .models;
-    // Input capabilities and reasoning levels can come from different sources.
-    let mut inputs = BTreeMap::new();
-    for model in &cache {
-        if let Some(id) = model["slug"].as_str()
-            && let Some(modes) = input_modalities(&model["input_modalities"])
-        {
-            inputs.insert(id, modes);
-        }
-    }
-    let mut ids = Vec::new();
-    for model in &saved {
-        let id = model["slug"].as_str().ok_or("模型目录缺少 slug")?;
+    let mut ids = Vec::with_capacity(saved.len());
+    let mut snapshots = BTreeMap::new();
+    for row in &saved {
+        let id = row["slug"].as_str().ok_or("模型目录缺少 slug")?.trim();
         ids.push(id.to_owned());
-        if let Some(modes) = input_modalities(&model["provider_input_modalities"]) {
-            inputs.insert(id, modes);
-        } else if let Some(modes) = input_modalities(&model["published_input_modalities"]) {
-            inputs.entry(id).or_insert(modes);
-        }
+        snapshots.entry(id).or_insert(row);
     }
     let mut models = model_entries(ids, cache.iter().chain(&saved))?;
     for model in &mut models {
-        if let Some(mut modes) = model["slug"].as_str().and_then(|id| inputs.remove(id)) {
-            // Local Chat and Anthropic protocol conversion accepts only text and images.
+        let id = model["slug"].as_str().expect("model_info sets slug");
+        let snapshot = snapshots[id];
+        let source = cache
+            .iter()
+            .find(|m| m["slug"] == id)
+            .unwrap_or(&Value::Null);
+        let inputs = input_modalities(&snapshot["provider_input_modalities"])
+            .or_else(|| input_modalities(&source["input_modalities"]))
+            .or_else(|| input_modalities(&snapshot["published_input_modalities"]));
+        if let Some(mut modes) = inputs {
             if protocol != "openai_responses" {
                 modes.retain(|&tag| tag != "audio");
+                if modes.is_empty() {
+                    modes.push("text");
+                }
             }
-            if !modes.is_empty() {
-                model["input_modalities"] = json!(modes);
-            }
+            model["input_modalities"] = json!(modes);
         }
-        // Only the local Codex cache may supply instructions, never provider metadata.
-        let Some(source) = cache.iter().find(|m| m["slug"] == model["slug"]) else {
-            continue;
-        };
-        if let Some(text) = source["base_instructions"].as_str() {
-            model["base_instructions"] = json!(text);
-        }
-        if source["model_messages"]["instructions_template"].is_string() {
-            model["model_messages"] = source["model_messages"].clone();
-        }
-        // Preserve user interaction without enabling unrelated route capabilities.
-        if let Some(tools) = source["experimental_supported_tools"].as_array() {
-            model["experimental_supported_tools"] = Value::Array(
-                tools
-                    .iter()
-                    .filter(|tool| {
-                        matches!(
-                            tool.as_str(),
-                            Some(
-                                "request_user_input_async"
-                                    | "send_message_to_user_async"
-                                    | "send_user_message_async"
-                                    | "request_user_input"
-                            )
-                        )
-                    })
-                    .cloned()
-                    .collect(),
-            );
-        }
+        capabilities::apply(model, snapshot, source, protocol, preferences);
     }
     Ok(serde_json::to_vec_pretty(&json!({"models": models}))?)
 }
@@ -693,13 +789,14 @@ mod tests {
     use std::thread;
     use tiny_http::{Header, Response, Server};
 
-    fn fixture_models(ids: &[&str]) -> ProviderModels {
+    pub(super) fn fixture_models(ids: &[&str]) -> ProviderModels {
         ProviderModels {
             base: "https://example.invalid/v1".into(),
             path: "/v1/models",
             ids: ids.iter().map(|id| id.to_string()).collect(),
             limits: BTreeMap::new(),
             inputs: BTreeMap::new(),
+            capabilities: BTreeMap::new(),
         }
     }
 
@@ -902,7 +999,11 @@ mod tests {
         assert_eq!(model["model_messages"], native["model_messages"]);
         assert_eq!(
             model["experimental_supported_tools"],
-            json!(["request_user_input_async", "send_message_to_user_async"])
+            json!([
+                "request_user_input_async",
+                "send_message_to_user_async",
+                "clock"
+            ])
         );
         let alias = &data.models[1];
         assert_eq!(alias["base_instructions"], "");

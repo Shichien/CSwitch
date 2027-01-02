@@ -20,6 +20,12 @@ mod tray;
 mod upstream;
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--refresh-managed-catalog") {
+        if std::env::args_os().nth(2).is_some() {
+            return Err("--refresh-managed-catalog 不接受附加参数".into());
+        }
+        return profiles::managed_catalog::run(&desktop::resolve_codex_home()?);
+    }
     if gateway::run_from_args(std::env::args())? {
         return Ok(());
     }

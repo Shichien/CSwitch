@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "managed_catalog.rs"]
+pub(crate) mod managed_catalog;
+
 const PROFILE_DIR: &str = "cswitch-profiles";
 const LEGACY_PROFILE_DIR: &str = "qpp-profiles";
 const PROVIDERS_FILE: &str = "providers.json";
@@ -414,27 +417,48 @@ impl ProfileStore {
 
     // Immutable files keep configuration backups valid across subsequent refreshes.
     pub fn codex_catalog_path(&self, id: &str) -> Result<Option<PathBuf>, Box<dyn Error>> {
-        use sha2::{Digest, Sha256};
-        let profile = self.load_provider(id)?;
-        let Some(catalog) = profile.catalog else {
+        let record = self
+            .list_providers()?
+            .into_iter()
+            .find(|r| r.id == id)
+            .ok_or("供应商不存在")?;
+        let Some(file) = &record.catalog_file else {
             return Ok(None);
         };
         let home = self.root.parent().ok_or("供应商目录缺少父目录")?;
+        let config = read_optional(&home.join("config.toml"))?;
+        let preferences = config
+            .as_deref()
+            .map(|text| catalog_preferences(text, Some(&record)))
+            .transpose()?
+            .unwrap_or_default();
+        let saved = fs::read(self.record_dir(&record)?.join(file))?;
         let cache = read_optional(&home.join("models_cache.json"))?;
-        let catalog = crate::model_catalog::codex_catalog(
-            &catalog,
-            cache.as_deref(),
-            &profile.record.protocol,
+        let (path, catalog) =
+            self.render_catalog(&record, &saved, cache.as_deref(), &preferences)?;
+        publish_catalog(&path, &catalog)?;
+        Ok(Some(path))
+    }
+
+    fn render_catalog(
+        &self,
+        record: &ProviderRecord,
+        saved: &[u8],
+        cache: Option<&[u8]>,
+        preferences: &crate::model_catalog::CatalogPreferences,
+    ) -> Result<(PathBuf, Vec<u8>), Box<dyn Error>> {
+        use sha2::{Digest, Sha256};
+        let catalog = crate::model_catalog::codex_catalog_with_context(
+            saved,
+            cache,
+            &record.protocol,
+            preferences,
         )?;
         let digest = format!("{:x}", Sha256::digest(&catalog));
         let path = self
-            .record_dir(&profile.record)?
+            .record_dir(record)?
             .join(format!("models-{digest}.json"));
-        if !path.exists() {
-            atomic_write_private(&path, &catalog)?;
-        }
-        verify_file(&path, &catalog)?;
-        Ok(Some(path))
+        Ok((path, catalog))
     }
 
     pub fn update_provider_catalog(
@@ -708,10 +732,15 @@ impl ProfileStore {
                 .map_err(|error| format!("读取模型目录引用失败 {}：{error}", source.display()))?;
             let document = crate::config::parse_config(document)
                 .map_err(|error| format!("解析模型目录引用失败 {}：{error}", source.display()))?;
-            if let Some(path) = document
+            let active = document
                 .get("model_catalog_json")
-                .and_then(toml_edit::Item::as_str)
-            {
+                .and_then(toml_edit::Item::as_str);
+            // A managed pointer temporarily shadows the user's own catalog. Its
+            // generation must survive cleanup until the original path is restored.
+            let previous = crate::config::catalog_state(&document)?
+                .filter(|(managed, _)| active == Some(managed.as_str()))
+                .and_then(|(_, previous)| previous);
+            for path in active.into_iter().chain(previous.as_deref()) {
                 let path = Path::new(path);
                 let paths = if index < backup_start {
                     &mut result.configs
@@ -827,6 +856,63 @@ impl ProfileStore {
         atomic_write_private(&self.registry_path(), &content)?;
         verify_file(&self.registry_path(), &content)
     }
+}
+
+fn catalog_preferences(
+    config: &[u8],
+    target: Option<&ProviderRecord>,
+) -> Result<crate::model_catalog::CatalogPreferences, Box<dyn Error>> {
+    let config = crate::config::parse_config(std::str::from_utf8(config)?)
+        .map_err(|_| "config.toml 格式无效，无法读取模型设置")?;
+    // Never carry a standalone search opt-in across providers or into a relay.
+    let standalone = target.is_some_and(|record| {
+        record.routing_mode == "direct"
+            && crate::config::custom_provider(&config).is_some_and(|custom| {
+                let base = record
+                    .inference_endpoint
+                    .as_deref()
+                    .and_then(|url| url.strip_suffix("/responses"))
+                    .unwrap_or(&record.api_url);
+                custom.get("base_url").and_then(toml_edit::Item::as_str) == Some(base)
+                    && custom.get("name").and_then(toml_edit::Item::as_str)
+                        == Some(record.name.as_str())
+                    && custom
+                        .get("supports_standalone_web_search")
+                        .and_then(toml_edit::Item::as_bool)
+                        == Some(true)
+            })
+    });
+    Ok(crate::model_catalog::CatalogPreferences {
+        lite_preserves_search: standalone
+            || config.get("web_search").and_then(toml_edit::Item::as_str) == Some("disabled"),
+        context_window: config
+            .get("model_context_window")
+            .and_then(toml_edit::Item::as_integer)
+            .filter(|v| *v > 0),
+        service_tier: config
+            .get("service_tier")
+            .and_then(toml_edit::Item::as_str)
+            .filter(|v| !v.is_empty() && *v != "default")
+            .map(str::to_owned),
+    })
+}
+
+fn publish_catalog(path: &Path, catalog: &[u8]) -> Result<(), Box<dyn Error>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err("模型目录目标不是常规文件".into()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // The model snapshot already owns this directory. Avoid changing
+            // its permissions or replacing a file created while staging.
+            atomic_write_checked(path, catalog, || match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+                Ok(_) => Err("目标模型目录在生成期间已改变，请重试".into()),
+            })?
+        }
+        Err(error) => return Err(error.into()),
+    }
+    verify_file(path, catalog)
 }
 
 fn validate_routing(
@@ -1089,6 +1175,16 @@ fn write_new_private(path: &Path, content: &[u8]) -> Result<(), Box<dyn Error>> 
 pub(crate) fn atomic_write_private(path: &Path, content: &[u8]) -> Result<(), Box<dyn Error>> {
     let parent = path.parent().ok_or("快照文件没有父目录")?;
     create_private_dir(parent)?;
+    atomic_write_checked(path, content, || Ok(()))
+}
+
+// Revalidate immediately before the rename, after staging and syncing the new contents.
+fn atomic_write_checked(
+    path: &Path,
+    content: &[u8],
+    before_rename: impl FnOnce() -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let parent = path.parent().ok_or("快照文件没有父目录")?;
     let temporary = parent.join(format!(
         ".{}.cswitch-{}-{}.tmp",
         path.file_name()
@@ -1097,14 +1193,15 @@ pub(crate) fn atomic_write_private(path: &Path, content: &[u8]) -> Result<(), Bo
         std::process::id(),
         NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed)
     ));
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&temporary)?;
     let result = (|| -> Result<(), Box<dyn Error>> {
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&temporary)?;
         file.write_all(content)?;
         file.sync_all()?;
+        before_rename()?;
         replace_file(&temporary, path)?;
         sync_directory(parent)?;
         Ok(())
@@ -1471,6 +1568,44 @@ mod tests {
 #[cfg(test)]
 mod generation_regression_tests {
     use super::*;
+
+    #[test]
+    fn cleanup_keeps_previous_catalog_while_the_managed_pointer_is_active() {
+        let home = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(home.path());
+        let first = store
+            .save_provider(
+                None,
+                "fixture",
+                "https://fixture.invalid",
+                b"fixture",
+                Some(br#"{"models":[]}"#),
+                b"",
+            )
+            .unwrap();
+        let previous = store
+            .record_dir(&first)
+            .unwrap()
+            .join("models-current.json");
+        let config = format!(
+            "model_catalog_json = {}\n",
+            toml_edit::Value::from(previous.to_str().unwrap())
+        );
+        let managed = home.path().join("current.json");
+        let live = crate::config::with_model_catalog(&config, Some(&managed)).unwrap();
+        let path = home.path().join("config.toml");
+        fs::write(&path, &live).unwrap();
+        store
+            .update_provider_snapshot(&first.id, b"", b"fixture")
+            .unwrap();
+        store.cleanup().unwrap();
+        assert!(previous.is_file());
+        assert!(store.delete_provider(&first.id).is_err());
+        fs::write(path, live.replacen("current.json", "external.json", 1)).unwrap();
+        store.cleanup().unwrap();
+        assert!(!previous.exists());
+    }
+
     #[test]
     fn cleanup_keeps_catalog_referenced_by_live_config_or_backup() {
         for from_backup in [false, true] {
